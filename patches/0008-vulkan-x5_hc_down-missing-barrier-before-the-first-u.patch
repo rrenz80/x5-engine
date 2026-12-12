@@ -1,0 +1,26 @@
+From 12f7f7f26e53abb905c54eda080793fbf0ca39e9 Mon Sep 17 00:00:00 2001
+From: Motore X5 <motore@localhost>
+Date: Fri, 11 Dec 2026 00:01:38 +0100
+Subject: [PATCH 08/12] vulkan: x5_hc_down, missing barrier before the first
+ use of rinv
+
+---
+ ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_down.comp | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_down.comp b/ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_down.comp
+index f54a810..7b0a529 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_down.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_down.comp
+@@ -80,6 +80,8 @@ void main() {
+         const uint t  = tok0 + tl;
+         rinv_sh[s][tl] = t < n_tokens ? inversesqrt(data_ms[t * nbm1 + s * nbm0] + eps) : 0.0f;
+     }
++    // the first B below reads what other subgroups wrote here
++    barrier();
+ 
+     CM_ACC acc[2][4];
+     [[unroll]]
+-- 
+2.53.0
+

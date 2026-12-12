@@ -1,0 +1,1962 @@
+From 04de4b4e1e837c2069053115967d406584b32518 Mon Sep 17 00:00:00 2001
+From: Motore X5 <motore@localhost>
+Date: Fri, 11 Dec 2026 00:36:31 +0100
+Subject: [PATCH 09/12] vulkan: x5 moe glu, the gate and up expert multiplies
+ and their swiglu in one pass (written by qwen3.8-flash-next)
+
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |   1 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 156 +++-
+ .../ggml-vulkan/vulkan-shaders/mul_mm.comp    |  83 ++-
+ .../vulkan-shaders/mul_mm_a_funcs.glsl        | 680 +++++++++++++++++
+ .../vulkan-shaders/mul_mm_funcs.glsl          | 682 +-----------------
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   3 +
+ tests/test-backend-ops.cpp                    |  86 +++
+ 7 files changed, 1000 insertions(+), 691 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_a_funcs.glsl
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 09ac1f1..bb6f4f4 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1067,6 +1067,7 @@ struct vk_device_struct {
+     vk_pipeline pipeline_top_k_rows[3][3]; // [i32 lists, f16 masks, f32 masks][rows per list: 1, up to 8, up to 32]
+     vk_pipeline pipeline_x5_fa_rows;
+     vk_pipeline pipeline_x5_mm_id[GGML_TYPE_COUNT];
++    vk_pipeline pipeline_x5_mm_id_glu[GGML_TYPE_COUNT];
+     vk_pipeline pipeline_x5_hc_norm;
+     vk_pipeline pipeline_x5_hc_post;
+     vk_pipeline pipeline_x5_hc_down;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index b091ac4..525b11a 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4543,6 +4543,20 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+             X5_MM_ID_CREATE(GGML_TYPE_IQ2_XXS, iq2_xxs)
+             X5_MM_ID_CREATE(GGML_TYPE_IQ1_M, iq1_m)
+ #undef X5_MM_ID_CREATE
++
++            // the same tile with a second expert matrix and the GLU folded in, see X5_GLU in mul_mm.comp
++            // the two A staging buffers and the two coopmat stages need the extra shared memory
++            if (device->properties.limits.maxComputeSharedMemorySize >= 40960) {
++#define X5_MM_ID_GLU_CREATE(TYPE, TSTR) \
++            ggml_vk_create_pipeline(device, device->pipeline_x5_mm_id_glu[TYPE], "x5_mm_id_glu_" #TSTR, x5_mm_id_glu_##TSTR##_f32_cm1_len, x5_mm_id_glu_##TSTR##_f32_cm1_data, "main", 6, sizeof(vk_x5_mat_mat_id_push_constants), { bm, bn, 1 }, { block_size, bm, bn, 32, wm, bn, 2, 16, 16, 16, 64, 1 }, 1, false, true, 64);
++                X5_MM_ID_GLU_CREATE(GGML_TYPE_IQ3_S, iq3_s)
++                X5_MM_ID_GLU_CREATE(GGML_TYPE_IQ3_XXS, iq3_xxs)
++                X5_MM_ID_GLU_CREATE(GGML_TYPE_IQ2_S, iq2_s)
++                X5_MM_ID_GLU_CREATE(GGML_TYPE_IQ2_XS, iq2_xs)
++                X5_MM_ID_GLU_CREATE(GGML_TYPE_IQ2_XXS, iq2_xxs)
++                X5_MM_ID_GLU_CREATE(GGML_TYPE_IQ1_M, iq1_m)
++#undef X5_MM_ID_GLU_CREATE
++            }
+         }
+     }
+ 
+@@ -7485,7 +7499,7 @@ static void ggml_vk_matmul_id(
+         uint32_t batch_stride_a, uint32_t batch_stride_b, uint32_t batch_stride_d,
+         uint32_t n_as, uint32_t nei0, uint32_t nei1, uint32_t nbi1, uint32_t ne11,
+         uint32_t row_ids_offset, uint32_t max_tiles,
+-        const vk_subbuffer & w = {}, uint32_t x5_scale = 0) {
++        const vk_subbuffer & w = {}, uint32_t x5_scale = 0, const vk_subbuffer & a2 = {}) {
+     VK_LOG_DEBUG("ggml_vk_matmul_id(a: (" << a.buffer->buffer << ", " << a.offset << ", " << a.size << "), b: (" << b.buffer->buffer << ", " << b.offset << ", " << b.size << "), d: (" << d.buffer->buffer << ", " << d.offset << ", " << d.size << "), ids: (" << ids.buffer->buffer << ", " << ids.offset << ", " << ids.size << "), expert_count: (" << expert_count_buf.buffer->buffer << ", " << expert_count_buf.offset << ", " << expert_count_buf.size << "), " <<
+         "m: " << m << ", n: " << n << ", k: " << k << ", stride_a: " << stride_a << ", stride_b: " << stride_b << ", stride_d: " << stride_d << ", " <<
+         "batch_stride_a: " << batch_stride_a << ", batch_stride_b: " << batch_stride_b << ", batch_stride_d: " << batch_stride_d << ", " <<
+@@ -7495,6 +7509,11 @@ static void ggml_vk_matmul_id(
+     if (pipeline->push_constant_size == sizeof(vk_x5_mat_mat_id_push_constants)) {
+         const vk_x5_mat_mat_id_push_constants pc = { m, n, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d,
+                                                      nei0, nei1, nbi1, ne11, n_as, row_ids_offset, x5_scale };
++        if (a2.buffer != nullptr) {
++            // the second expert matrix of a fused GLU takes the slot of W
++            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, d, ids, expert_count_buf, a2 }, pc, elements);
++            return;
++        }
+         // the shader reads the weights only when x5_scale is set, so B stands in for the unused binding
+         const vk_subbuffer w_buf = x5_scale != 0 ? w : b;
+         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, d, ids, expert_count_buf, w_buf }, pc, elements);
+@@ -7835,6 +7854,49 @@ static vk_pipeline ggml_vk_x5_mm_id_pipeline(const ggml_backend_vk_context * cct
+     return pipeline;
+ }
+ 
++// gate and up of one MoE expert slot and the GLU over their results, see X5_GLU in mul_mm.comp
++static constexpr std::initializer_list<ggml_op> x5_moe_glu_pattern { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
++
++// the six x5_mm_id_glu pipelines are created together, IQ3_S stands for all of them
++static bool ggml_vk_x5_moe_glu_enabled(const vk_device& device) {
++    static const bool disabled = getenv("GGML_VK_DISABLE_X5_MM_ID_GLU") != nullptr;
++
++    return !disabled && device->pipeline_x5_mm_id_glu[GGML_TYPE_IQ3_S] != nullptr;
++}
++
++// the edges of x5_moe_glu_pattern: the two MUL_MAT_ID share their activations and their ids, the GLU
++// reads both results. It also tells which of the two nodes is the gate, i.e. the one the GLU silu()es.
++static bool ggml_vk_x5_moe_glu_pair(const ggml_cgraph * cgraph, int node_idx,
++                                    ggml_tensor ** gate, ggml_tensor ** up, ggml_tensor ** glu) {
++    if (node_idx + 3 > cgraph->n_nodes) {
++        return false;
++    }
++
++    ggml_tensor * n0 = cgraph->nodes[node_idx];
++    ggml_tensor * n1 = cgraph->nodes[node_idx + 1];
++    ggml_tensor * g = cgraph->nodes[node_idx + 2];
++
++    if (n0->op != GGML_OP_MUL_MAT_ID || n1->op != GGML_OP_MUL_MAT_ID || g->op != GGML_OP_GLU) {
++        return false;
++    }
++    if (n0->src[1] != n1->src[1] || n0->src[2] != n1->src[2]) {
++        return false;
++    }
++
++    if (g->src[0] == n0 && g->src[1] == n1) {
++        *gate = n0;
++        *up = n1;
++    } else if (g->src[0] == n1 && g->src[1] == n0) {
++        *gate = n1;
++        *up = n0;
++    } else {
++        return false;
++    }
++    *glu = g;
++
++    return true;
++}
++
+ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, bool disable_split_k) {
+     VK_LOG_DEBUG("ggml_vk_mul_mat_q_f16((" << src0 << ", name=" << src0->name << ", type=" << ggml_type_name(src0->type) << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
+     std::cerr << "), (" << src1 << ", name=" << src1->name << ", type=" << ggml_type_name(src1->type) << ", ne0=" << src1->ne[0] << ", ne1=" << src1->ne[1] << ", ne2=" << src1->ne[2] << ", ne3=" << src1->ne[3] << ", nb0=" << src1->nb[0] << ", nb1=" << src1->nb[1] << ", nb2=" << src1->nb[2] << ", nb3=" << src1->nb[3];
+@@ -9139,7 +9201,7 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
+     }
+ }
+ 
+-static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst, ggml_tensor * mul) {
++static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst, ggml_tensor * mul, ggml_tensor * glu, ggml_tensor * up_a) {
+     VK_LOG_DEBUG("ggml_vk_mul_mat_id_q_f16((" << src0 << ", name=" << src0->name << ", type=" << src0->type << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
+     std::cerr << "), (" << src1 << ", name=" << src1->name << ", type=" << src1->type << ", ne0=" << src1->ne[0] << ", ne1=" << src1->ne[1] << ", ne2=" << src1->ne[2] << ", ne3=" << src1->ne[3] << ", nb0=" << src1->nb[0] << ", nb1=" << src1->nb[1] << ", nb2=" << src1->nb[2] << ", nb3=" << src1->nb[3];
+     std::cerr << "), (" << ids << ", name=" << ids->name << ", type=" << ids->type << ", ne0=" << ids->ne[0] << ", ne1=" << ids->ne[1] << ", ne2=" << ids->ne[2] << ", ne3=" << ids->ne[3] << ", nb0=" << ids->nb[0] << ", nb1=" << ids->nb[1] << ", nb2=" << ids->nb[2] << ", nb3=" << ids->nb[3];
+@@ -9170,8 +9232,8 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context&
+ 
+     const uint64_t n_as = ne02;
+ 
+-    // with the MUL fused, the tile writes into the MUL node's buffer
+-    ggml_tensor * dst_out = mul != nullptr ? mul : dst;
++    // with the MUL fused, the tile writes into the MUL node's buffer; with the GLU fused, into the GLU node's
++    ggml_tensor * dst_out = glu != nullptr ? glu : (mul != nullptr ? mul : dst);
+     ggml_backend_vk_buffer_context * dst_buf_ctx = (ggml_backend_vk_buffer_context *)dst_out->buffer->context;
+     ggml_backend_vk_buffer_context * src0_buf_ctx = (ggml_backend_vk_buffer_context *)src0->buffer->context;
+     ggml_backend_vk_buffer_context * src1_buf_ctx = (ggml_backend_vk_buffer_context *)src1->buffer->context;
+@@ -9254,7 +9316,9 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context&
+     const vk_pipeline x5_pipeline = ggml_vk_x5_mm_id_pipeline(ctx, src0, src1, ids, dst);
+     if (x5_pipeline != nullptr) {
+         GGML_ASSERT(!qx_needs_dequant && !qy_needs_dequant && !quantize_y);
+-        pipeline = x5_pipeline;
++        // with a fused GLU the same tile multiplies the two expert matrices in one pass, see X5_GLU
++        pipeline = glu != nullptr ? ctx->device->pipeline_x5_mm_id_glu[src0->type] : x5_pipeline;
++        GGML_ASSERT(pipeline != nullptr);
+     }
+ 
+     const uint32_t bn = pipeline->wg_denoms[1];
+@@ -9491,7 +9555,8 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context&
+         stride_batch_x, stride_batch_y, ne20*ne21,
+         n_as, nei0, nei1, nbi1 / ggml_type_size(ids->type), ne11, row_ids_offset, max_tiles,
+         mul != nullptr ? ggml_vk_tensor_subbuffer(ctx, mul->src[1]) : vk_subbuffer{},
+-        mul != nullptr ? 1u : 0u
++        mul != nullptr ? 1u : 0u,
++        glu != nullptr ? ggml_vk_tensor_subbuffer(ctx, up_a) : vk_subbuffer{}
+     );  // NOLINT
+ 
+     if (x_non_contig || qx_needs_dequant) {
+@@ -9786,7 +9851,15 @@ void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const
+             cgraph->nodes[node_idx + 1]->src[0] == dst) {
+             mul = cgraph->nodes[node_idx + 1];
+         }
+-        ggml_vk_mul_mat_id_q_f16(ctx, subctx, src0, src1, src2, dst, mul);
++        // with the GLU fused, it multiplies the gate and the up matrices and writes the GLU node's buffer
++        ggml_tensor * gate = nullptr;
++        ggml_tensor * up = nullptr;
++        ggml_tensor * glu = nullptr;
++        if (ctx->num_additional_fused_ops == 2 && ggml_vk_x5_moe_glu_pair(cgraph, node_idx, &gate, &up, &glu)) {
++            src0 = gate->src[0];
++            dst = gate;
++        }
++        ggml_vk_mul_mat_id_q_f16(ctx, subctx, src0, src1, src2, dst, mul, glu, glu != nullptr ? up->src[0] : nullptr);
+     }
+ 
+     if (dst->src[3] != nullptr && !folded) {
+@@ -17186,6 +17259,55 @@ bool ggml_vk_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b, bool
+     return false;
+ }
+ 
++// the gate and up multiplies of an expert slot and their swiglu, run by one x5_mm_id_glu pass
++static bool ggml_vk_can_fuse_x5_moe_glu(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
++                                        int node_idx) {
++    if (!ggml_vk_x5_moe_glu_enabled(ctx->device)) {
++        return false;
++    }
++    // the two MUL_MAT_ID have no use other than the GLU
++    if (!ggml_can_fuse_subgraph(cgraph, node_idx, x5_moe_glu_pattern, { node_idx + 2 })) {
++        return false;
++    }
++
++    ggml_tensor * gate = nullptr;
++    ggml_tensor * up = nullptr;
++    ggml_tensor * glu = nullptr;
++    if (!ggml_vk_x5_moe_glu_pair(cgraph, node_idx, &gate, &up, &glu)) {
++        return false;
++    }
++    // one pipeline runs both multiplies: same weights type and layout, same hints, no expert scale to fold
++    if (gate->src[3] != nullptr || up->src[3] != nullptr ||
++        gate->src[0]->type != up->src[0]->type ||
++        !ggml_are_same_shape(gate->src[0], up->src[0]) || !ggml_are_same_stride(gate->src[0], up->src[0]) ||
++        ggml_prec_get_acc(gate) != ggml_prec_get_acc(up) ||
++        memcmp(gate->op_params, up->op_params, sizeof(gate->op_params)) != 0) {
++        return false;
++    }
++    // the tile reads gate and up, so a swapped GLU is not handled; op_params[1] is the swap flag
++    if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0) {
++        return false;
++    }
++    // everything in f32, in place: the GLU result is written where the products would be
++    if (gate->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32 ||
++        !ggml_are_same_shape(gate, glu) || !ggml_is_contiguous(gate) || !ggml_is_contiguous(up) ||
++        !ggml_is_contiguous(glu) || get_misalign_bytes(ctx, glu) != 0) {
++        return false;
++    }
++    // the x5 tile conditions, on both matrices
++    if (ctx->device->pipeline_x5_mm_id_glu[gate->src[0]->type] == nullptr ||
++        ggml_vk_x5_mm_id_pipeline(ctx, gate->src[0], gate->src[1], gate->src[2], gate) == nullptr ||
++        ggml_vk_x5_mm_id_pipeline(ctx, up->src[0], up->src[1], up->src[2], up) == nullptr) {
++        return false;
++    }
++    // the GLU result must not cover the activations or the ids the pass still reads
++    if (ggml_vk_tensors_overlap(glu, gate->src[1], false) || ggml_vk_tensors_overlap(glu, gate->src[2], false)) {
++        return false;
++    }
++
++    return true;
++}
++
+ bool ggml_vk_can_fuse_rms_norm_mul_rope(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
+                                                int node_idx) {
+     const ggml_tensor *rms = cgraph->nodes[node_idx + 0];
+@@ -17499,6 +17621,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 fusion_string = "MUL_MAT_ID_MUL";
+                 op_srcs_fused_elementwise[0] = false;
+                 op_srcs_fused_elementwise[1] = true;
++            } else if (ggml_vk_can_fuse_x5_moe_glu(ctx, cgraph, i)) {
++                ctx->num_additional_fused_ops = 2;
++                fusion_string = "X5_MOE_GLU";
++                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+             } else if (ggml_vk_can_fuse_x5_hc_mix(ctx, cgraph, i)) {
+                 ctx->num_additional_fused_ops = x5_hc_mix_pattern.size() - 1;
+                 // the lo_in read by the inject view is the other output of the fusion
+@@ -17851,6 +17977,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+ 
+     // the x5 hc mix group has to stay together, like the fusion patterns below
+     const bool x5_hc_opt = ggml_vk_x5_hc_enabled(ctx);
++    // so does the gate/up pair of an expert slot fed to one x5_mm_id_glu pass
++    const bool x5_moe_glu_opt = ggml_vk_x5_moe_glu_enabled(ctx->device);
+ 
+     auto const &is_empty = [](const ggml_tensor * node) -> bool {
+         return node->op == GGML_OP_NONE || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_TRANSPOSE || node->op == GGML_OP_VIEW || node->op == GGML_OP_PERMUTE;
+@@ -17887,6 +18015,11 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+     std::vector<bool> used(graph->n_nodes, false);
+     std::set<ggml_tensor *> used_node_set;
+ 
++    // scratch for the x5 gate/up pair checks
++    ggml_tensor * x5_gate = nullptr;
++    ggml_tensor * x5_up = nullptr;
++    ggml_tensor * x5_glu = nullptr;
++
+     int first_unused = 0;
+ 
+     // scheduled or zero-compute nodes in [lo, hi)
+@@ -18013,6 +18146,12 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+             keep_pattern(x5_hc_mix_pattern);
+             continue;
+         }
++        if (x5_moe_glu_opt && ggml_vk_x5_moe_glu_pair(graph, first_unused, &x5_gate, &x5_up, &x5_glu)) {
++            // the alloc deps keep the activations alive until the GLU result is written
++            add_pattern_alloc_deps(x5_moe_glu_pattern, first_unused + (int) x5_moe_glu_pattern.size() - 1);
++            keep_pattern(x5_moe_glu_pattern);
++            continue;
++        }
+ 
+         // GATED_DELTA_NET and the copy of its final state: keep them adjacent (see ggml_vk_gdn_state_copy)
+         if (graph->nodes[first_unused]->op == GGML_OP_GATED_DELTA_NET) {
+@@ -18080,7 +18219,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+                 match_pattern(rope_view_set_rows_pattern, j) ||
+                 match_pattern(hc_post_gate_pattern, j) ||
+                 match_pattern(hc_post_sigmoid_gate_pattern, j) ||
+-                (x5_hc_opt && match_pattern(x5_hc_mix_pattern, j))) {
++                (x5_hc_opt && match_pattern(x5_hc_mix_pattern, j)) ||
++                (x5_moe_glu_opt && ggml_vk_x5_moe_glu_pair(graph, j, &x5_gate, &x5_up, &x5_glu))) {
+                 continue;
+             }
+             bool ok = true;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp
+index f7292fd..26cf91c 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp
+@@ -132,7 +132,25 @@ layout (binding = 3) writeonly buffer S {D_TYPE data_s[];};
+ #ifdef MUL_MAT_ID
+ layout (binding = 3) readonly buffer IDS {int data_ids[];};
+ layout (binding = 4) readonly buffer RowMap {uint data_row_map[];};
+-#ifdef X5_MM_ID
++#if defined(X5_MM_ID) && defined(X5_GLU)
++// second expert weight matrix of a fused GLU, same type and shape as A
++layout (binding = 5) readonly buffer A2 {A_TYPE data_a2[];};
++#if defined(DATA_A_F32)
++layout (binding = 5) readonly buffer A2_SCALAR {float data_a2_scalar[];};
++#elif defined(DATA_A_F16)
++layout (binding = 5) readonly buffer A2_SCALAR {float16_t data_a2_scalar[];};
++#elif defined(DATA_A_BF16)
++layout (binding = 5) readonly buffer A2_SCALAR {uint16_t data_a2_scalar[];};
++#elif defined(DATA_A_F8_E4M3)
++layout (binding = 5) readonly buffer A2_SCALAR {uint8_t data_a2_scalar[];};
++#endif
++#if defined(A_TYPE_PACKED16)
++layout (binding = 5) readonly buffer A2_PACKED16 {A_TYPE_PACKED16 data_a2_packed16[];};
++#endif
++#if defined(A_TYPE_PACKED32)
++layout (binding = 5) readonly buffer A2_PACKED32 {A_TYPE_PACKED32 data_a2_packed32[];};
++#endif
++#elif defined(X5_MM_ID)
+ // per token and expert slot weight of a fused MUL, see x5_scale
+ layout (binding = 5) readonly buffer W { float data_w[]; };
+ #endif
+@@ -222,17 +240,44 @@ layout(constant_id = 15) const bool stream_k = false;
+ #define SHMEM_STRIDE (BK / 2 + SHMEM_STRIDE_PAD)
+ 
+ shared FLOAT_TYPEV2 buf_a[BM * SHMEM_STRIDE];
++#ifdef X5_GLU
++shared FLOAT_TYPEV2 buf_a2[BM * SHMEM_STRIDE];
++#endif
+ shared FLOAT_TYPEV2 buf_b[BN * SHMEM_STRIDE];
+ 
+ #define NUM_WARPS (BLOCK_SIZE / WARP)
+ 
+ #ifdef COOPMAT
+ shared ACC_TYPE coopmat_stage[TM * TN * NUM_WARPS];
++#ifdef X5_GLU
++shared ACC_TYPE coopmat_stage2[TM * TN * NUM_WARPS];
++#endif
+ #endif
+ 
+ #include "mul_mm_id_funcs.glsl"
+ #include "mul_mm_funcs.glsl"
+ 
++#ifdef X5_GLU
++// the A decoders once more, on the second weight matrix
++#define data_a data_a2
++#define data_a_scalar data_a2_scalar
++#define data_a_packed16 data_a2_packed16
++#define data_a_packed32 data_a2_packed32
++#define store_a store_a2
++#define load_a_to_shmem load_a2_to_shmem
++#define x5_load_a_iq3s x5_load_a2_iq3s
++#define buf_a buf_a2
++#include "mul_mm_a_funcs.glsl"
++#undef data_a
++#undef data_a_scalar
++#undef data_a_packed16
++#undef data_a_packed32
++#undef store_a
++#undef load_a_to_shmem
++#undef x5_load_a_iq3s
++#undef buf_a
++#endif
++
+ #ifdef MULMAT_QUANT
+ #include "iq_shmem_init.glsl"
+ #endif
+@@ -395,10 +440,17 @@ void main() {
+ #ifdef X5_MM_ID
+     // A tiles of the warp's rows, kept in registers across the column loop
+     coopmat<FLOAT_TYPE, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> rows_a[cms_per_row];
++#ifdef X5_GLU
++    coopmat<FLOAT_TYPE, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> rows_a2[cms_per_row];
++    coopmat<ACC_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> sums2[cms_per_row * cms_per_col];
++#endif
+ #endif
+ 
+     [[unroll]] for (uint i = 0; i < cms_per_row * cms_per_col; i++) {
+         sums[i] = coopmat<ACC_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0.0f);
++#ifdef X5_GLU
++        sums2[i] = coopmat<ACC_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0.0f);
++#endif
+     }
+ #else
+     ACC_TYPEV2 sums[WMITER * TM * WNITER * TN/2];
+@@ -418,9 +470,15 @@ void main() {
+     for (uint block = start_k; block < end_k; block += BK) {
+ #if defined(X5_MM_ID) && defined(DATA_A_IQ3_S)
+         x5_load_a_iq3s(pos_a);
++#ifdef X5_GLU
++        x5_load_a2_iq3s(pos_a);
++#endif
+ #else
+         [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) {
+             load_a_to_shmem(pos_a, loadr_a, loadc_a + l, ir * BM + loadc_a + l, block, end_k);
++#ifdef X5_GLU
++            load_a2_to_shmem(pos_a, loadr_a, loadc_a + l, ir * BM + loadc_a + l, block, end_k);
++#endif
+         }
+ #endif
+         #if defined(MUL_MAT_ID) && !defined(X5_MM_ID)
+@@ -452,12 +510,20 @@ void main() {
+             [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
+                 coopMatLoad(rows_a[cm_row], buf_a, a_shmem_index(warp_r * WM + cm_row * TM, i / 2), a_shmem_stride(), gl_CooperativeMatrixLayoutRowMajor);
+             }
++#ifdef X5_GLU
++            [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
++                coopMatLoad(rows_a2[cm_row], buf_a2, a_shmem_index(warp_r * WM + cm_row * TM, i / 2), a_shmem_stride(), gl_CooperativeMatrixLayoutRowMajor);
++            }
++#endif
+             [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+                 if (cm_col < n_cols) {
+                     coopMatLoad(cache_b, buf_b, cm_col * TN * SHMEM_STRIDE + i / 2, SHMEM_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+ 
+                     [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
+                         sums[cm_col * cms_per_row + cm_row] = coopMatMulAdd(rows_a[cm_row], cache_b, sums[cm_col * cms_per_row + cm_row]);
++#ifdef X5_GLU
++                        sums2[cm_col * cms_per_row + cm_row] = coopMatMulAdd(rows_a2[cm_row], cache_b, sums2[cm_col * cms_per_row + cm_row]);
++#endif
+                     }
+                 }
+             }
+@@ -564,6 +630,9 @@ void main() {
+             }
+ #endif
+             coopMatStore(sums[cm_col * cms_per_row + cm_row], coopmat_stage, warp_i * TM * TN, TM, gl_CooperativeMatrixLayoutColumnMajor);
++#ifdef X5_GLU
++            coopMatStore(sums2[cm_col * cms_per_row + cm_row], coopmat_stage2, warp_i * TM * TN, TM, gl_CooperativeMatrixLayoutColumnMajor);
++#endif
+ 
+             barrier();
+             [[unroll]] for (uint col = 0; col < TN; col += storestride) {
+@@ -572,12 +641,20 @@ void main() {
+ 
+                 const u16vec2 row_idx = row_ids[row_i - ic * BN];
+ 
+-#ifdef X5_MM_ID
++#if defined(X5_MM_ID) && !defined(X5_GLU)
+                 // one weight per output column, multiplied in float like the unfused MUL
+                 const float w = p.x5_scale != 0 ? data_w[row_idx.y * p.nei0 + row_idx.x] : 1.0f;
++#endif
++#if defined(X5_MM_ID) && defined(X5_GLU)
++                // the fused GLU, same formula as swiglu.comp
++                const uint stage_i = warp_i * TM * TN + (col + store_c) * TM + store_r;
++                const float g = coopmat_stage[stage_i];
++                const float u = coopmat_stage2[stage_i];
+ #endif
+                 if (dr + cm_row * TM + store_r < p.M) {
+-#ifdef X5_MM_ID
++#if defined(X5_MM_ID) && defined(X5_GLU)
++                    data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr + cm_row * TM + store_r] = D_TYPE(g / (1.0f + exp(-g)) * u);
++#elif defined(X5_MM_ID)
+                     data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr + cm_row * TM + store_r] = D_TYPE(w * coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]);
+ #else
+                     data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr + cm_row * TM + store_r] = D_TYPE(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]);
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_a_funcs.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_a_funcs.glsl
+new file mode 100644
+index 0000000..ebe65fd
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_a_funcs.glsl
+@@ -0,0 +1,680 @@
++void store_a(uint m, uint k_pair, FLOAT_TYPEV2 value) {
++    buf_a[a_shmem_index(m, k_pair)] = value;
++}
++
++void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uint idx_m, const uint block, const uint end_k) {
++#if defined(DATA_A_F32) || defined(DATA_A_F16)
++#if LOAD_VEC_A == 8
++    if (ALIGNED != 0) {
++        const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
++        const uint k_pair = row * LOAD_VEC_A / 2;
++        const bool valid = ALIGNED != ALIGNED_K_TAIL || block + row * LOAD_VEC_A < end_k;
++        FLOAT_TYPEV8 aa = valid ? FLOAT_TYPEV8(data_a[idx]) : FLOAT_TYPEV8(0.0);
++        store_a(col, k_pair,     aa[0].xy);
++        store_a(col, k_pair + 1, aa[0].zw);
++        store_a(col, k_pair + 2, aa[1].xy);
++        store_a(col, k_pair + 3, aa[1].zw);
++        return;
++    }
++#elif LOAD_VEC_A == 4
++    if (ALIGNED != 0) {
++        const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
++        const uint k_pair = row * LOAD_VEC_A / 2;
++        const bool valid = ALIGNED != ALIGNED_K_TAIL || block + row * LOAD_VEC_A < end_k;
++        FLOAT_TYPEV4 aa = valid ? FLOAT_TYPEV4(data_a[idx]) : FLOAT_TYPEV4(0.0);
++        store_a(col, k_pair,     aa.xy);
++        store_a(col, k_pair + 1, aa.zw);
++        return;
++    }
++#endif
++    const uint idx = pos_a + col * p.stride_a + row * 2;
++    if (idx_m < p.M && block + row * 2 + 1 < end_k) {
++        store_a(col, row, FLOAT_TYPEV2(data_a_scalar[idx],
++                                       data_a_scalar[idx + 1]));
++    } else if (idx_m < p.M && block + row * 2 < end_k) {
++        store_a(col, row, FLOAT_TYPEV2(data_a_scalar[idx], 0.0f));
++    } else {
++        store_a(col, row, FLOAT_TYPEV2(0.0f));
++    }
++#elif defined(DATA_A_BF16)
++#if LOAD_VEC_A == 4
++    if (ALIGNED != 0) {
++        const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
++        const uint k_pair = row * LOAD_VEC_A / 2;
++        FLOAT_TYPEV4 aa = FLOAT_TYPEV4(TO_FLOAT_TYPE(data_a[idx]));
++        store_a(col, k_pair,     aa.xy);
++        store_a(col, k_pair + 1, aa.zw);
++        return;
++    }
++#endif
++    const uint idx = pos_a + col * p.stride_a + row * 2;
++    if (idx_m < p.M && block + row * 2 + 1 < end_k) {
++        store_a(col, row, FLOAT_TYPEV2(TO_FLOAT_TYPE(data_a_scalar[idx]),
++                                       TO_FLOAT_TYPE(data_a_scalar[idx + 1])));
++    } else if (idx_m < p.M && block + row * 2 < end_k) {
++        store_a(col, row, FLOAT_TYPEV2(TO_FLOAT_TYPE(data_a_scalar[idx]), 0.0f));
++    } else {
++        store_a(col, row, FLOAT_TYPEV2(0.0f));
++    }
++#elif defined(DATA_A_IQ1_S)
++    const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
++    const uint k_pair = row * LOAD_VEC_A / 2;
++
++    const uint ib = idx / 32;
++    const uint ib32 = (idx % 32) / 4;
++    const uint ib8 = idx % 32;
++
++    const float d = float(data_a[ib].d);
++    const uint qh = data_a[ib].qh[ib32];
++    const uint qs = data_a[ib].qs[ib8];
++    const float dl = d * (2 * bitfieldExtract(qh, 12, 3) + 1);
++    const float delta = ((qh & 0x8000) != 0) ? -IQ1S_DELTA : IQ1S_DELTA;
++    const int16_t grid = int16_t(iq1s_grid[qs | (bitfieldExtract(qh, 3 * int(ib8 & 3), 3) << 8)]);
++
++    [[unroll]] for (int k = 0; k < 4; ++k) {
++        store_a(col, k_pair + k, FLOAT_TYPEV2(dl * (bitfieldExtract(grid, 4 * k    , 2) + delta),
++                                            dl * (bitfieldExtract(grid, 4 * k + 2, 2) + delta)));
++
++    }
++#elif defined(DATA_A_IQ1_M)
++    const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
++    const uint k_pair = row * LOAD_VEC_A / 2;
++
++    const uint ib = idx / 32;
++    const uint ib8 = idx % 32;
++    const uint ib16 = ib8 / 2;
++
++    const uint16_t[4] scales = data_a[ib].scales;
++    const u16vec4 s = u16vec4(scales[0], scales[1], scales[2], scales[3]) >> 12;
++    const float d = float(unpackHalf2x16(s.x | (s.y << 4) | (s.z << 8) | (s.w << 12)).x);
++    const uint sc = scales[ib8 / 8];
++    const uint qs = data_a[ib].qs[ib8];
++    const uint qh = data_a[ib].qh[ib16] >> (4 * (ib8 & 1));
++    const float dl = d * (2 * bitfieldExtract(sc, 3 * int(ib16 & 3), 3) + 1);
++    const float delta = ((qh & 8) != 0) ? -IQ1M_DELTA : IQ1M_DELTA;
++    const int16_t grid = int16_t(iq1s_grid[qs | ((qh & 7) << 8)]);
++
++    [[unroll]] for (int k = 0; k < 4; ++k) {
++        store_a(col, k_pair + k, FLOAT_TYPEV2(dl * (bitfieldExtract(grid, 4 * k    , 2) + delta),
++                                            dl * (bitfieldExtract(grid, 4 * k + 2, 2) + delta)));
++
++    }
++#elif defined(DATA_A_IQ2_XXS)
++    const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
++    const uint k_pair = row * LOAD_VEC_A / 2;
++
++    const uint ib = idx / 32;
++    const uint ib32 = (idx % 32) / 4;
++    const uint ib8 = idx % 4;
++
++    const float d = float(data_a[ib].d);
++    const uint qs = data_a[ib].qs[8 * ib32 + ib8];
++    const uint signs = pack32(u8vec4(
++        data_a[ib].qs[8*ib32 + 4],
++        data_a[ib].qs[8*ib32 + 5],
++        data_a[ib].qs[8*ib32 + 6],
++        data_a[ib].qs[8*ib32 + 7]
++    ));
++    const FLOAT_TYPE db = FLOAT_TYPE(d * 0.25 * (0.5 + (signs >> 28)));
++    const uint32_t sign7 = bitfieldExtract(signs, 7 * int(ib8), 7);
++    const uint sign = sign7 | (bitCount(sign7) << 7);
++    const uvec2 grid = iq2xxs_grid[qs];
++    const vec4 grid0 = vec4(unpack8(grid.x));
++    const vec4 grid1 = vec4(unpack8(grid.y));
++
++    store_a(col, k_pair, db * FLOAT_TYPEV2((sign &   1) != 0 ? -grid0.x : grid0.x,
++                                            (sign &   2) != 0 ? -grid0.y : grid0.y));
++
++    store_a(col, k_pair + 1, db * FLOAT_TYPEV2((sign &   4) != 0 ? -grid0.z : grid0.z,
++                                            (sign &   8) != 0 ? -grid0.w : grid0.w));
++
++    store_a(col, k_pair + 2, db * FLOAT_TYPEV2((sign &  16) != 0 ? -grid1.x : grid1.x,
++                                            (sign &  32) != 0 ? -grid1.y : grid1.y));
++
++    store_a(col, k_pair + 3, db * FLOAT_TYPEV2((sign &  64) != 0 ? -grid1.z : grid1.z,
++                                            (sign & 128) != 0 ? -grid1.w : grid1.w));
++
++#elif defined(DATA_A_IQ2_XS)
++    const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
++    const uint k_pair = row * LOAD_VEC_A / 2;
++
++    const uint ib = idx / 32;
++    const uint ib32 = (idx % 32) / 4;
++    const uint ib8 = idx % 4;
++
++    const float d = float(data_a[ib].d);
++    const uint scale = (data_a[ib].scales[ib32] >> (2 * (ib8 & 2))) & 0xf;
++    const FLOAT_TYPE db = FLOAT_TYPE(d * 0.25 * (0.5 + scale));
++    const uint qs = data_a[ib].qs[4 * ib32 + ib8];
++    const uint sign7 = qs >> 9;
++    const uint sign = sign7 | (bitCount(sign7) << 7);
++    const uvec2 grid = iq2xs_grid[qs & 511];
++    const vec4 grid0 = vec4(unpack8(grid.x));
++    const vec4 grid1 = vec4(unpack8(grid.y));
++
++    store_a(col, k_pair, db * FLOAT_TYPEV2((sign &   1) != 0 ? -grid0.x : grid0.x,
++                                            (sign &   2) != 0 ? -grid0.y : grid0.y));
++
++    store_a(col, k_pair + 1, db * FLOAT_TYPEV2((sign &   4) != 0 ? -grid0.z : grid0.z,
++                                            (sign &   8) != 0 ? -grid0.w : grid0.w));
++
++    store_a(col, k_pair + 2, db * FLOAT_TYPEV2((sign &  16) != 0 ? -grid1.x : grid1.x,
++                                            (sign &  32) != 0 ? -grid1.y : grid1.y));
++
++    store_a(col, k_pair + 3, db * FLOAT_TYPEV2((sign &  64) != 0 ? -grid1.z : grid1.z,
++                                            (sign & 128) != 0 ? -grid1.w : grid1.w));
++
++#elif defined(DATA_A_IQ2_S)
++    const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
++    const uint k_pair = row * LOAD_VEC_A / 2;
++
++    const uint ib = idx / 32;
++    const uint ib8 = idx % 32;
++    const uint ib32 = ib8 / 4;
++
++    const uint scale = (data_a[ib].scales[ib32] >> (2 * (ib8 & 2))) & 0xf;
++    const uint qs = data_a[ib].qs[ib8];
++    const uint qh = data_a[ib].qh[ib32];
++    const uint qhshift = 2 * (ib8 % 4);
++    const uint sign = data_a[ib].qs[QUANT_K_IQ2_S / 8 + ib8];
++
++    const float d = float(data_a[ib].d);
++    const FLOAT_TYPE db = FLOAT_TYPE(d * 0.25 * (0.5 + scale));
++    const uvec2 grid = iq2s_grid[qs | ((qh << (8 - qhshift)) & 0x300)];
++    const vec4 grid0 = vec4(unpack8(grid.x));
++    const vec4 grid1 = vec4(unpack8(grid.y));
++
++    store_a(col, k_pair, db * FLOAT_TYPEV2((sign &   1) != 0 ? -grid0.x : grid0.x,
++                                            (sign &   2) != 0 ? -grid0.y : grid0.y));
++
++    store_a(col, k_pair + 1, db * FLOAT_TYPEV2((sign &   4) != 0 ? -grid0.z : grid0.z,
++                                            (sign &   8) != 0 ? -grid0.w : grid0.w));
++
++    store_a(col, k_pair + 2, db * FLOAT_TYPEV2((sign &  16) != 0 ? -grid1.x : grid1.x,
++                                            (sign &  32) != 0 ? -grid1.y : grid1.y));
++
++    store_a(col, k_pair + 3, db * FLOAT_TYPEV2((sign &  64) != 0 ? -grid1.z : grid1.z,
++                                            (sign & 128) != 0 ? -grid1.w : grid1.w));
++
++#elif defined(DATA_A_IQ3_XXS)
++    const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
++    const uint k_pair = row * LOAD_VEC_A / 2;
++
++    const uint ib = idx / 64;
++    const uint iqs = idx % 64;
++    const uint is = QUANT_K_IQ3_XXS / 4 + 4 * (iqs / 8);
++
++    const float d = float(data_a[ib].d);
++    const uint qs = data_a[ib].qs[iqs];
++    const uint signs = pack32(u16vec2(
++        data_a_packed16[ib].qs[is/2],
++        data_a_packed16[ib].qs[is/2+1]
++    ));
++    const float db = d * 0.5 * (0.5 + (signs >> 28));
++    const uint32_t sign7 = bitfieldExtract(signs, 7 * (int(iqs / 2) % 4), 7);
++    const uint sign = (sign7 | (bitCount(sign7) << 7)) >> (4 * (idx % 2));
++    const uint grid = iq3xxs_grid[qs];
++    const vec4 v = db * vec4(unpack8(grid));
++
++    store_a(col, k_pair, FLOAT_TYPEV2((sign &   1) != 0 ? -v.x : v.x,
++                                        (sign &   2) != 0 ? -v.y : v.y));
++
++    store_a(col, k_pair + 1, FLOAT_TYPEV2((sign &   4) != 0 ? -v.z : v.z,
++                                        (sign &   8) != 0 ? -v.w : v.w));
++
++#elif defined(DATA_A_IQ3_S)
++    const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
++    const uint k_pair = row * LOAD_VEC_A / 2;
++
++    const uint ib = idx / 64;
++    const uint iqs = idx % 64;
++    const uint iqh = iqs / 8;
++
++    const float d = float(data_a[ib].d);
++    const uint qs = data_a[ib].qs[iqs];
++    const uint qh = data_a[ib].qh[iqh];
++    const int8_t sign = int8_t(data_a[ib].signs[iqs / 2] >> (4 * (idx % 2)));
++    const uint scale = data_a[ib].scales[iqs / 16];
++    const i8vec2 sign01 = i8vec2(1 - (2 & i8vec2(sign << 1, sign)));
++    const float db = d * (1 + 2 * ((scale >> (4 * (iqh & 1))) & 0xf));
++    const uint32_t grid = iq3s_grid[qs | ((qh << (8 - (iqs % 8))) & 256)];
++    const vec4 v = db * vec4(unpack8(grid));
++
++    store_a(col, k_pair, FLOAT_TYPEV2((sign &   1) != 0 ? -v.x : v.x,
++                                        (sign &   2) != 0 ? -v.y : v.y));
++
++    store_a(col, k_pair + 1, FLOAT_TYPEV2((sign &   4) != 0 ? -v.z : v.z,
++                                        (sign &   8) != 0 ? -v.w : v.w));
++
++#elif defined(DATA_A_IQ4_XS)
++    const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
++    const uint k_pair = row * LOAD_VEC_A / 4;
++
++    const uint ib = idx / 32;
++    const uint ib32 = (idx % 32) / 4;
++    const uint iq = 4 * ib32 + (idx % 4);
++
++    const uint sl = (data_a[ib].scales_l[ib32/2] >> (4 * (ib32 & 1))) & 0xF;
++    const uint sh = ((data_a[ib].scales_h) >> (2 * ib32)) & 3;
++    const float d = float(data_a[ib].d);
++    const float dl = d * float(int(sl | (sh << 4)) - 32);
++    const uint vui = uint(data_a_packed32[ib].qs[iq]);
++
++    const u8vec4 qs0 = unpack8( vui       & 0x0F0F0F0F);
++    const u8vec4 qs1 = unpack8((vui >> 4) & 0x0F0F0F0F);
++    const vec4 v0 = dl * vec4(kvalues_iq4nl[qs0.x], kvalues_iq4nl[qs0.y], kvalues_iq4nl[qs0.z], kvalues_iq4nl[qs0.w]);
++    const vec4 v1 = dl * vec4(kvalues_iq4nl[qs1.x], kvalues_iq4nl[qs1.y], kvalues_iq4nl[qs1.z], kvalues_iq4nl[qs1.w]);
++
++    store_a(col, k_pair,     FLOAT_TYPEV2(v0.xy));
++    store_a(col, k_pair + 1, FLOAT_TYPEV2(v0.zw));
++    store_a(col, k_pair + 8, FLOAT_TYPEV2(v1.xy));
++    store_a(col, k_pair + 9, FLOAT_TYPEV2(v1.zw));
++
++#elif defined(DATA_A_IQ4_NL)
++    const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
++    const uint k_pair = row * LOAD_VEC_A / 4;
++
++    const uint ib = idx / 8;
++    const uint iqs = idx & 0x07;
++
++    const FLOAT_TYPE d = FLOAT_TYPE(data_a_packed16[ib].d);
++    const uint vui = uint(data_a_packed16[ib].qs[iqs]);
++
++    store_a(col, k_pair, d * FLOAT_TYPEV2(kvalues_iq4nl[vui & 0xF],
++                                            kvalues_iq4nl[bitfieldExtract(vui, 8, 4)]));
++
++    store_a(col, k_pair + 8, d * FLOAT_TYPEV2(kvalues_iq4nl[bitfieldExtract(vui, 4, 4)],
++                                            kvalues_iq4nl[vui >> 12]));
++
++#elif defined(DATA_A_MXFP4)
++    const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
++    const uint k_pair = row * LOAD_VEC_A / 4;
++
++    const uint ib = idx / 8;
++    const uint iqs = (idx & 0x07) * 2;
++
++    const uint vui = uint(data_a[ib].qs[iqs]);
++    const uint vui2 = uint(data_a[ib].qs[iqs+1]);
++
++#ifdef USE_OCP_FP4
++    const float d = e8m0_to_fp32(data_a[ib].e);
++    const u8vec2 packed = u8vec2(vui, vui2);
++    store_a(col, k_pair, FLOAT_TYPEV2(bitcastExtractfe2m1EXT(packed, 0u)) * FLOAT_TYPE(d));
++    store_a(col, k_pair + 8, FLOAT_TYPEV2(bitcastExtractfe2m1EXT(packed, 4u)) * FLOAT_TYPE(d));
++#else
++    const float d = e8m0_to_fp32(data_a[ib].e) * 0.5;
++    store_a(col, k_pair, FLOAT_TYPEV2(kvalues_mxfp4[vui  & 0xF] * d,
++                                        kvalues_mxfp4[vui2 & 0xF] * d));
++
++    store_a(col, k_pair + 8, FLOAT_TYPEV2(kvalues_mxfp4[vui  >>  4] * d,
++                                        kvalues_mxfp4[vui2 >>  4] * d));
++
++#endif
++#elif defined(DATA_A_NVFP4)
++    const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
++    const uint eff_row = (row & 3) + (row & ~3) * 2;
++
++    const uint ib = idx / 16u;
++    const uint sub = (idx & 0xC) >> 2;
++    const uint iqs = (idx & 0xF) * 2;
++    const uint vui = uint(data_a[ib].qs[iqs]);
++    const uint vui2 = uint(data_a[ib].qs[iqs+1]);
++
++#ifdef USE_OCP_FP4
++    const FLOAT_TYPE d = FLOAT_TYPE(ue4m3_from_bits(data_a[ib].d[sub]));
++    const u8vec2 packed = u8vec2(vui, vui2);
++    store_a(col, eff_row,     FLOAT_TYPEV2(bitcastExtractfe2m1EXT(packed, 0u)) * d);
++    store_a(col, eff_row + 4, FLOAT_TYPEV2(bitcastExtractfe2m1EXT(packed, 4u)) * d);
++#else
++    const float d = ue4m3_to_fp32(data_a[ib].d[sub]) * 0.5;
++    store_a(col, eff_row,     FLOAT_TYPEV2(kvalues_mxfp4[vui  & 0xF] * d,
++                                            kvalues_mxfp4[vui2 & 0xF] * d));
++    store_a(col, eff_row + 4, FLOAT_TYPEV2(kvalues_mxfp4[vui  >>  4] * d,
++                                            kvalues_mxfp4[vui2 >>  4] * d));
++#endif
++#elif defined(DATA_A_F8_E4M3)
++#if LOAD_VEC_A == 4
++            if (ALIGNED != 0) {
++                const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
++                const uint k_pair = row * LOAD_VEC_A / 2;
++                FLOAT_TYPEV4 aa = FLOAT_TYPEV4(e4m3_to_fp32(data_a[idx]));
++                store_a(col, k_pair,     aa.xy);
++                store_a(col, k_pair + 1, aa.zw);
++                return;
++            }
++#endif
++            const uint idx = pos_a + col * p.stride_a + row * 2;
++            if (idx_m < p.M && block + row * 2 + 1 < end_k) {
++                store_a(col, row, FLOAT_TYPEV2(e4m3_to_fp32(data_a_scalar[idx]),
++                                               e4m3_to_fp32(data_a_scalar[idx + 1])));
++            } else if (idx_m < p.M && block + row * 2 < end_k) {
++                store_a(col, row, FLOAT_TYPEV2(e4m3_to_fp32(data_a_scalar[idx]), 0.0f));
++            } else {
++                store_a(col, row, FLOAT_TYPEV2(0.0f));
++            }
++#else
++    if (MmTypeA == GGML_TYPE_Q4_0) {
++        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
++        const uint k_pair = row * mm_load_vec_a() / 4;
++
++        const uint ib = idx / 4;
++        const uint iqs = idx & 0x03;
++
++        const float d = float(a_q4_0_p16.data[ib].d);
++        const uint vui = uint(a_q4_0_p16.data[ib].qs[2*iqs]) | (uint(a_q4_0_p16.data[ib].qs[2*iqs + 1]) << 16);
++        const vec4 v0 = (vec4(unpack8(vui & 0x0F0F0F0F)) - 8.0f) * d;
++        const vec4 v1 = (vec4(unpack8((vui >> 4) & 0x0F0F0F0F)) - 8.0f) * d;
++
++        store_a(col, k_pair, FLOAT_TYPEV2(v0.xy));
++        store_a(col, k_pair + 1, FLOAT_TYPEV2(v0.zw));
++        store_a(col, k_pair + 8, FLOAT_TYPEV2(v1.xy));
++        store_a(col, k_pair + 9, FLOAT_TYPEV2(v1.zw));
++    } else if (MmTypeA == GGML_TYPE_Q4_1) {
++        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
++        const uint k_pair = row * mm_load_vec_a() / 4;
++
++        const uint ib = idx / 4;
++        const uint iqs = idx & 0x03;
++
++        const vec2 dm = vec2(a_q4_1_p32.data[ib].dm);
++        const uint vui = a_q4_1_p32.data[ib].qs[iqs];
++        const vec4 v0 = vec4(unpack8(vui & 0x0F0F0F0F)) * dm.x + dm.y;
++        const vec4 v1 = vec4(unpack8((vui >> 4) & 0x0F0F0F0F)) * dm.x + dm.y;
++
++        store_a(col, k_pair, FLOAT_TYPEV2(v0.xy));
++        store_a(col, k_pair + 1, FLOAT_TYPEV2(v0.zw));
++        store_a(col, k_pair + 8, FLOAT_TYPEV2(v1.xy));
++        store_a(col, k_pair + 9, FLOAT_TYPEV2(v1.zw));
++    } else if (MmTypeA == GGML_TYPE_Q5_0) {
++        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
++        const uint k_pair = row * mm_load_vec_a() / 4;
++
++        const uint ib = idx / 8;
++        const uint iqs = idx & 0x07;
++
++        const float d = float(a_q5_0_p16.data[ib].d);
++        const uint uint_qh = uint(a_q5_0_p16.data[ib].qh[1]) << 16 | uint(a_q5_0_p16.data[ib].qh[0]);
++        const ivec2 qh0 = ivec2(((uint_qh >> 2*iqs) << 4) & 0x10, (uint_qh >> (2*iqs + 12)) & 0x10);
++        const ivec2 qh1 = ivec2(((uint_qh >> (2*iqs + 1)) << 4) & 0x10, (uint_qh >> (2*iqs + 13)) & 0x10);
++
++        const uint vui = uint(a_q5_0_p16.data[ib].qs[iqs]);
++        const vec4 v = (vec4((vui & 0xF) | qh0.x, ((vui >> 4) & 0xF) | qh0.y, ((vui >> 8) & 0xF) | qh1.x, (vui >> 12) | qh1.y) - 16.0f) * d;
++
++        store_a(col, k_pair, FLOAT_TYPEV2(v.xz));
++        store_a(col, k_pair + 8, FLOAT_TYPEV2(v.yw));
++    } else if (MmTypeA == GGML_TYPE_Q5_1) {
++        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
++        const uint k_pair = row * mm_load_vec_a() / 4;
++
++        const uint ib = idx / 4;
++        const uint iqs = idx & 0x03;
++
++        const vec2 dm = vec2(a_q5_1_p32.data[ib].dm);
++        const uint uint_qh = a_q5_1_p32.data[ib].qh;
++        const uvec2 qh0 = uvec2(((uint_qh >> 4*iqs) << 4) & 0x10, (uint_qh >> (4*iqs + 12)) & 0x10);
++        const uvec2 qh1 = uvec2(((uint_qh >> (4*iqs + 1)) << 4) & 0x10, (uint_qh >> (4*iqs + 13)) & 0x10);
++        const uvec2 qh2 = uvec2(((uint_qh >> (4*iqs + 2)) << 4) & 0x10, (uint_qh >> (4*iqs + 14)) & 0x10);
++        const uvec2 qh3 = uvec2(((uint_qh >> (4*iqs + 3)) << 4) & 0x10, (uint_qh >> (4*iqs + 15)) & 0x10);
++
++        const uint vui = a_q5_1_p32.data[ib].qs[iqs];
++        const vec4 v0 = vec4((vui & 0xF) | qh0.x, ((vui >> 4) & 0xF) | qh0.y, ((vui >> 8) & 0xF) | qh1.x, ((vui >> 12) & 0xF) | qh1.y) * dm.x + dm.y;
++        const vec4 v1 = vec4(((vui >> 16) & 0xF) | qh2.x, ((vui >> 20) & 0xF) | qh2.y, ((vui >> 24) & 0xF) | qh3.x, ((vui >> 28) & 0xF) | qh3.y) * dm.x + dm.y;
++
++        store_a(col, k_pair, FLOAT_TYPEV2(v0.xz));
++        store_a(col, k_pair + 1, FLOAT_TYPEV2(v1.xz));
++        store_a(col, k_pair + 8, FLOAT_TYPEV2(v0.yw));
++        store_a(col, k_pair + 9, FLOAT_TYPEV2(v1.yw));
++    } else if (MmTypeA == GGML_TYPE_Q8_0) {
++        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
++        const uint k_pair = row * mm_load_vec_a() / 2;
++
++        const uint ib = idx / 8;
++        const uint iqs = idx & 0x07;
++
++        const float d = float(a_q8_0_p16.data[ib].d);
++        const i8vec2 v0 = unpack8(int32_t(a_q8_0_p16.data[ib].qs[2*iqs])).xy; // vec4 used due to #12147
++        const i8vec2 v1 = unpack8(int32_t(a_q8_0_p16.data[ib].qs[2*iqs + 1])).xy;
++        const vec4 v = vec4(v0.x, v0.y, v1.x, v1.y) * d;
++
++        store_a(col, k_pair, FLOAT_TYPEV2(v.xy));
++        store_a(col, k_pair + 1, FLOAT_TYPEV2(v.zw));
++    } else if (MmTypeA == GGML_TYPE_Q1_0) {
++        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
++        const uint k_pair = row * mm_load_vec_a() / 2;
++
++        const uint ib = idx / 16;
++        const uint iqs = idx & 0xfu;
++
++        const float d = float(a_q1_0.data[ib].d);
++        const uint bits = uint(a_q1_0.data[ib].qs[iqs]);
++
++        store_a(col, k_pair, FLOAT_TYPEV2((bits & 0x01u) != 0u ? d : -d, (bits & 0x02u) != 0u ? d : -d));
++        store_a(col, k_pair + 1, FLOAT_TYPEV2((bits & 0x04u) != 0u ? d : -d, (bits & 0x08u) != 0u ? d : -d));
++        store_a(col, k_pair + 2, FLOAT_TYPEV2((bits & 0x10u) != 0u ? d : -d, (bits & 0x20u) != 0u ? d : -d));
++        store_a(col, k_pair + 3, FLOAT_TYPEV2((bits & 0x40u) != 0u ? d : -d, (bits & 0x80u) != 0u ? d : -d));
++    } else if (MmTypeA == GGML_TYPE_Q2_0) {
++        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
++        const uint k_pair = row * mm_load_vec_a() / 2;
++
++        const uint ib = idx / 16;
++        const uint iqs = idx & 0xfu;
++
++        const FLOAT_TYPE d = FLOAT_TYPE(a_q2_0.data[ib].d);
++        const uint bits = uint(a_q2_0.data[ib].qs[iqs]);
++
++        store_a(col, k_pair, d * (FLOAT_TYPEV2(bits & 3u, (bits >> 2u) & 3u) - FLOAT_TYPEV2(1.0f)));
++        store_a(col, k_pair + 1, d * (FLOAT_TYPEV2((bits >> 4u) & 3u, bits >> 6u) - FLOAT_TYPEV2(1.0f)));
++    } else if (MmTypeA == GGML_TYPE_Q2_K) {
++        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
++        const uint k_pair = row * mm_load_vec_a() / 2;
++
++        const uint ib = idx / 64;                          // 4 values per idx
++        const uint iqs = (idx % 64) * 2;                   // 0,2,4..126
++
++        const uint qsi = (iqs / 64) * 16 + (iqs % 16);     // 0..15
++        const uint scalesi = iqs / 8;                      // 0..15
++        const uint qsshift = ((iqs % 64) / 16) * 2;        // 0,2,4,6
++
++        const vec4 qs = vec4(unpack8((a_q2_k_p32.data[ib].qs[qsi / 2] >> qsshift) & 0x03030303));
++        const uint scales = a_q2_k.data[ib].scales[scalesi];
++        const vec2 dm = vec2(a_q2_k.data[ib].dm);
++
++        const vec4 v = dm.x * float(scales & 0xF) * qs - dm.y * float(scales >> 4);
++
++        store_a(col, k_pair, FLOAT_TYPEV2(v.xy));
++        store_a(col, k_pair + 1, FLOAT_TYPEV2(v.zw));
++    } else if (MmTypeA == GGML_TYPE_Q3_K) {
++        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
++        const uint k_pair = row * mm_load_vec_a() / 2;
++
++        const uint ib = idx / 128;                   // 2 values per idx
++        const uint iqs = idx % 128;                  // 0..127
++
++        const uint n = iqs / 64;                     // 0,1
++        const uint qsi = n * 32 + (iqs % 16) * 2;    // 0,2,4..62
++        const uint hmi =          (iqs % 16) * 2;    // 0,2,4..30
++        const uint j = (iqs % 64) / 4;               // 0..3
++        const uint is = iqs / 8;                     // 0..15
++        const uint halfsplit = ((iqs % 64) / 16);    // 0,1,2,3
++        const uint qsshift = halfsplit * 2;          // 0,2,4,6
++
++        const int8_t us = int8_t(((a_q3_k.data[ib].scales[is % 8] >> (4 * int(is / 8))) & 0xF)
++                                | (((a_q3_k.data[ib].scales[8 + (is % 4)] >> (2 * int(is / 4))) & 3) << 4));
++        const float dl = float(a_q3_k.data[ib].d) * float(us - 32);
++
++        const vec2 qs = vec2(unpack8((uint(a_q3_k_p16.data[ib].qs[qsi / 2]) >> qsshift) & 0x0303).xy);
++        const vec2 hm = vec2(unpack8(((uint(a_q3_k_p16.data[ib].hmask[hmi / 2]) >> (4 * n + halfsplit)) & 0x0101 ^ 0x0101) << 2).xy);
++
++        store_a(col, k_pair, FLOAT_TYPEV2(dl * (qs.x - hm.x),
++                                        dl * (qs.y - hm.y)));
++
++    } else if (MmTypeA == GGML_TYPE_Q4_K) {
++        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
++        const uint k_pair = row * mm_load_vec_a() / 2;
++
++        const uint ib = idx / 64;                  // 4 values per idx
++        const uint iqs = (idx % 64) * 2;           // 0,2,4..126
++
++        const uint n = iqs / 32;                   // 0,1,2,3
++        const uint b = (iqs % 32) / 16;            // 0,1
++        const uint is = 2 * n + b;                 // 0..7
++        const uint qsi = n * 32 + (iqs % 16) * 2;  // 0,2,4..126
++
++        const vec2 loadd = vec2(a_q4_k.data[ib].dm);
++
++        const uvec3 scales = uvec3(a_q4_k_p32.data[ib].scales[0],
++                                    a_q4_k_p32.data[ib].scales[1],
++                                    a_q4_k_p32.data[ib].scales[2]);
++        const uint scalesoffs = (is & 3) * 8;
++
++        const uint scidx0 = (is < 4) ? 0 : 2;
++        const uint scidxshift0 = scalesoffs;
++        const uint scidxshift1 = (is < 4) ? scalesoffs : scalesoffs + 2;
++        const uint mbidx0 = (is < 4) ? 1 : 2;
++        const uint mbidxshift0 = (is < 4) ? scalesoffs : scalesoffs + 4;
++        const uint mbidxshift1 = (is < 4) ? scalesoffs : scalesoffs + 2;
++
++        const uint8_t sc    = uint8_t(((scales[scidx0] >> scidxshift0) & 0xF) | ((scales[0] >> scidxshift1) & 0x30));
++        const uint8_t mbyte = uint8_t(((scales[mbidx0] >> mbidxshift0) & 0xF) | ((scales[1] >> mbidxshift1) & 0x30));
++
++        const float d = loadd.x * sc;
++        const float m = -loadd.y * mbyte;
++
++        const vec4 q = vec4(unpack8((a_q4_k_p32.data[ib].qs[qsi / 4] >> (b * 4)) & 0x0F0F0F0F));
++
++        store_a(col, k_pair, FLOAT_TYPEV2(fma(d, q.x, m), fma(d, q.y, m)));
++        store_a(col, k_pair + 1, FLOAT_TYPEV2(fma(d, q.z, m), fma(d, q.w, m)));
++    } else if (MmTypeA == GGML_TYPE_Q5_K) {
++        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
++        const uint k_pair = row * mm_load_vec_a() / 2;
++
++        const uint ib = idx / 64;                  // 4 values per idx
++        const uint iqs = (idx % 64) * 2;           // 0,2,4..126
++
++        const uint n = iqs / 32;                   // 0,1,2,3
++        const uint b = (iqs % 32) / 16;            // 0,1
++        const uint is = 2 * n + b;                 // 0..7
++        const uint qsi = n * 32 + (iqs % 16) * 2;  // 0,2,4..126
++        const uint qhi = (iqs % 16) * 2;           // 0,2,4..30
++
++        const vec2 loadd = vec2(a_q5_k.data[ib].dm);
++
++        const uvec3 scales = uvec3(a_q5_k_p32.data[ib].scales[0],
++                                    a_q5_k_p32.data[ib].scales[1],
++                                    a_q5_k_p32.data[ib].scales[2]);
++        const uint scalesoffs = (is & 3) * 8;
++
++        const uint scidx0 = (is < 4) ? 0 : 2;
++        const uint scidxshift0 = scalesoffs;
++        const uint scidxshift1 = (is < 4) ? scalesoffs : scalesoffs + 2;
++        const uint mbidx0 = (is < 4) ? 1 : 2;
++        const uint mbidxshift0 = (is < 4) ? scalesoffs : scalesoffs + 4;
++        const uint mbidxshift1 = (is < 4) ? scalesoffs : scalesoffs + 2;
++
++        const uint8_t sc    = uint8_t(((scales[scidx0] >> scidxshift0) & 0xF) | ((scales[0] >> scidxshift1) & 0x30));
++        const uint8_t mbyte = uint8_t(((scales[mbidx0] >> mbidxshift0) & 0xF) | ((scales[1] >> mbidxshift1) & 0x30));
++
++        const float d = loadd.x * sc;
++        const float m = -loadd.y * mbyte;
++
++        const uint qs = (a_q5_k_p32.data[ib].qs[qsi / 4] >> (b * 4)) & 0x0F0F0F0F;
++        const uint qh = ((a_q5_k_p32.data[ib].qh[qhi / 4] >> (iqs / 16)) & 0x01010101) << 4;
++        const vec4 q = vec4(unpack8(qs | qh));
++
++        store_a(col, k_pair, FLOAT_TYPEV2(fma(d, q.x, m), fma(d, q.y, m)));
++        store_a(col, k_pair + 1, FLOAT_TYPEV2(fma(d, q.z, m), fma(d, q.w, m)));
++    } else if (MmTypeA == GGML_TYPE_Q6_K) {
++        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
++        const uint k_pair = row * mm_load_vec_a() / 2;
++
++        const uint ib = idx / 128;                  // 2 values per idx
++        const uint iqs = idx % 128;                 // 0..127
++
++        const uint n = iqs / 64;                    // 0,1
++        const uint b = ((iqs % 64) / 32) * 4;       // 0,4
++        const uint is_b = (iqs % 16) / 8;           // 0,1
++        const uint qhshift = ((iqs % 64) / 16) * 2; // 0,2,4,6
++        const uint is = 8 * n + qhshift + is_b;     // 0..15
++        const uint qsi = n * 32 + (iqs % 32);       // 0..63
++        const uint qhi = n * 16 + (iqs % 16);       // 0..31
++
++        const float dscale = float(a_q6_k.data[ib].d) * float(a_q6_k.data[ib].scales[is]);
++
++        const uint ql = (uint(a_q6_k_p16.data[ib].ql[qsi]) >> b) & 0x0F0F;
++        const uint qh = (uint(a_q6_k_p16.data[ib].qh[qhi]) >> qhshift) & 0x0303;
++        const vec2 q = (vec2(unpack8(ql | (qh << 4)).xy) - 32) * dscale;
++
++        store_a(col, k_pair, FLOAT_TYPEV2(q.x, q.y));
++    } else if (MmTypeA == GGML_TYPE_TQ1_0) {
++        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
++
++        const uint ib  = idx / 128;                        // 2 values per idx
++        const uint iqs = (idx % 128) * 2;                  // elem 0,2,4..254
++
++        const float d = float(a_tq1_0.data[ib].d);
++        vec2 v;
++        for (uint kk = 0u; kk < 2u; ++kk) {
++            const uint e = iqs + kk;
++            const uint bidx = tq1_0_byte_of(e);
++            const uint qbyte = uint(bidx < 48u ? a_tq1_0.data[ib].qs[bidx]
++                                               : a_tq1_0.data[ib].qh[bidx - 48u]);
++            v[kk] = d * (float(tq1_0_trit(qbyte, tq1_0_digit_of(e))) - 1.0);
++        }
++
++        const uint k_pair = row * mm_load_vec_a() / 2;
++        store_a(col, k_pair, FLOAT_TYPEV2(v.xy));
++    } else if (MmTypeA == GGML_TYPE_TQ2_0) {
++        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
++
++        const uint ib = idx / 128;                         // 2 values per idx
++        const uint iqs = (idx % 128) * 2;                  // elem 0,2,4..254
++
++        const uint qsi   = (iqs / 128) * 32 + (iqs % 32);  // byte pair start
++        const uint shift = 2 * ((iqs % 128) / 32);         // 0,2,4,6
++
++        const uvec2 qs = uvec2(a_tq2_0.data[ib].qs[qsi], a_tq2_0.data[ib].qs[qsi + 1]);
++        const float d = float(a_tq2_0.data[ib].d);
++
++        const vec2 v = d * (vec2((qs >> shift) & 3) - 1.0);
++
++        const uint k_pair = row * mm_load_vec_a() / 2;
++        store_a(col, k_pair, FLOAT_TYPEV2(v.xy));
++    }
++#endif
++}
++
++#if defined(X5_MM_ID) && defined(DATA_A_IQ3_S)
++// one invocation decodes 16 consecutive weights of a row
++void x5_load_a_iq3s(const uint pos_a) {
++    [[unroll]] for (uint l = 0; l < 2 * BM; l += BLOCK_SIZE) {
++        const uint t    = gl_LocalInvocationID.x + l;
++        if (t >= 2 * BM) {
++            continue;
++        }
++        const uint m    = t >> 1;
++        const uint half_bk = t & 1;
++        const uint idx  = pos_a + m * p.stride_a / LOAD_VEC_A + 4 * half_bk; // in vectors of 4 weights
++        const uint ib   = idx / 64;
++        const uint hs   = (idx % 64) / 4;                                    // 16 of these per block of 256 weights
++
++        const uint qs0  = uint(data_a_packed16[ib].qs[2 * hs]);
++        const uint qs1  = uint(data_a_packed16[ib].qs[2 * hs + 1]);
++        const uint sg   = uint(data_a_packed16[ib].signs[hs]);               // bit i: weight i is negative
++        const uint qh   = uint(data_a[ib].qh[hs / 2]) >> (4 * (hs & 1));     // ninth bits of the 4 grid indices
++        const uint sc   = (uint(data_a[ib].scales[hs / 4]) >> (4 * ((hs / 2) & 1))) & 0xF;
++        const float db  = float(data_a[ib].d) * float(1 + 2 * sc);
++
++        const uint g[4] = uint[4](iq3s_grid[(qs0 & 0xFF) | ((qh << 8) & 0x100)],
++                                  iq3s_grid[(qs0 >> 8)   | ((qh << 7) & 0x100)],
++                                  iq3s_grid[(qs1 & 0xFF) | ((qh << 6) & 0x100)],
++                                  iq3s_grid[(qs1 >> 8)   | ((qh << 5) & 0x100)]);
++
++        [[unroll]] for (uint j = 0; j < 4; ++j) {
++            const vec4 v = db * vec4(unpack8(g[j]));
++            const uint s = sg >> (4 * j);
++            store_a(m, 8 * half_bk + 2 * j,     FLOAT_TYPEV2((s & 1) != 0 ? -v.x : v.x, (s & 2) != 0 ? -v.y : v.y));
++            store_a(m, 8 * half_bk + 2 * j + 1, FLOAT_TYPEV2((s & 4) != 0 ? -v.z : v.z, (s & 8) != 0 ? -v.w : v.w));
++        }
++    }
++}
++#endif
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl
+index 42bd123..9680050 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl
+@@ -13,686 +13,7 @@ uint a_shmem_stride() {
+     return APPLY_SLM_A_RESHAPE ? TK / 2 : SHMEM_STRIDE;
+ }
+ 
+-void store_a(uint m, uint k_pair, FLOAT_TYPEV2 value) {
+-    buf_a[a_shmem_index(m, k_pair)] = value;
+-}
+-
+-void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uint idx_m, const uint block, const uint end_k) {
+-#if defined(DATA_A_F32) || defined(DATA_A_F16)
+-#if LOAD_VEC_A == 8
+-    if (ALIGNED != 0) {
+-        const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
+-        const uint k_pair = row * LOAD_VEC_A / 2;
+-        const bool valid = ALIGNED != ALIGNED_K_TAIL || block + row * LOAD_VEC_A < end_k;
+-        FLOAT_TYPEV8 aa = valid ? FLOAT_TYPEV8(data_a[idx]) : FLOAT_TYPEV8(0.0);
+-        store_a(col, k_pair,     aa[0].xy);
+-        store_a(col, k_pair + 1, aa[0].zw);
+-        store_a(col, k_pair + 2, aa[1].xy);
+-        store_a(col, k_pair + 3, aa[1].zw);
+-        return;
+-    }
+-#elif LOAD_VEC_A == 4
+-    if (ALIGNED != 0) {
+-        const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
+-        const uint k_pair = row * LOAD_VEC_A / 2;
+-        const bool valid = ALIGNED != ALIGNED_K_TAIL || block + row * LOAD_VEC_A < end_k;
+-        FLOAT_TYPEV4 aa = valid ? FLOAT_TYPEV4(data_a[idx]) : FLOAT_TYPEV4(0.0);
+-        store_a(col, k_pair,     aa.xy);
+-        store_a(col, k_pair + 1, aa.zw);
+-        return;
+-    }
+-#endif
+-    const uint idx = pos_a + col * p.stride_a + row * 2;
+-    if (idx_m < p.M && block + row * 2 + 1 < end_k) {
+-        store_a(col, row, FLOAT_TYPEV2(data_a_scalar[idx],
+-                                       data_a_scalar[idx + 1]));
+-    } else if (idx_m < p.M && block + row * 2 < end_k) {
+-        store_a(col, row, FLOAT_TYPEV2(data_a_scalar[idx], 0.0f));
+-    } else {
+-        store_a(col, row, FLOAT_TYPEV2(0.0f));
+-    }
+-#elif defined(DATA_A_BF16)
+-#if LOAD_VEC_A == 4
+-    if (ALIGNED != 0) {
+-        const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
+-        const uint k_pair = row * LOAD_VEC_A / 2;
+-        FLOAT_TYPEV4 aa = FLOAT_TYPEV4(TO_FLOAT_TYPE(data_a[idx]));
+-        store_a(col, k_pair,     aa.xy);
+-        store_a(col, k_pair + 1, aa.zw);
+-        return;
+-    }
+-#endif
+-    const uint idx = pos_a + col * p.stride_a + row * 2;
+-    if (idx_m < p.M && block + row * 2 + 1 < end_k) {
+-        store_a(col, row, FLOAT_TYPEV2(TO_FLOAT_TYPE(data_a_scalar[idx]),
+-                                       TO_FLOAT_TYPE(data_a_scalar[idx + 1])));
+-    } else if (idx_m < p.M && block + row * 2 < end_k) {
+-        store_a(col, row, FLOAT_TYPEV2(TO_FLOAT_TYPE(data_a_scalar[idx]), 0.0f));
+-    } else {
+-        store_a(col, row, FLOAT_TYPEV2(0.0f));
+-    }
+-#elif defined(DATA_A_IQ1_S)
+-    const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
+-    const uint k_pair = row * LOAD_VEC_A / 2;
+-
+-    const uint ib = idx / 32;
+-    const uint ib32 = (idx % 32) / 4;
+-    const uint ib8 = idx % 32;
+-
+-    const float d = float(data_a[ib].d);
+-    const uint qh = data_a[ib].qh[ib32];
+-    const uint qs = data_a[ib].qs[ib8];
+-    const float dl = d * (2 * bitfieldExtract(qh, 12, 3) + 1);
+-    const float delta = ((qh & 0x8000) != 0) ? -IQ1S_DELTA : IQ1S_DELTA;
+-    const int16_t grid = int16_t(iq1s_grid[qs | (bitfieldExtract(qh, 3 * int(ib8 & 3), 3) << 8)]);
+-
+-    [[unroll]] for (int k = 0; k < 4; ++k) {
+-        store_a(col, k_pair + k, FLOAT_TYPEV2(dl * (bitfieldExtract(grid, 4 * k    , 2) + delta),
+-                                            dl * (bitfieldExtract(grid, 4 * k + 2, 2) + delta)));
+-
+-    }
+-#elif defined(DATA_A_IQ1_M)
+-    const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
+-    const uint k_pair = row * LOAD_VEC_A / 2;
+-
+-    const uint ib = idx / 32;
+-    const uint ib8 = idx % 32;
+-    const uint ib16 = ib8 / 2;
+-
+-    const uint16_t[4] scales = data_a[ib].scales;
+-    const u16vec4 s = u16vec4(scales[0], scales[1], scales[2], scales[3]) >> 12;
+-    const float d = float(unpackHalf2x16(s.x | (s.y << 4) | (s.z << 8) | (s.w << 12)).x);
+-    const uint sc = scales[ib8 / 8];
+-    const uint qs = data_a[ib].qs[ib8];
+-    const uint qh = data_a[ib].qh[ib16] >> (4 * (ib8 & 1));
+-    const float dl = d * (2 * bitfieldExtract(sc, 3 * int(ib16 & 3), 3) + 1);
+-    const float delta = ((qh & 8) != 0) ? -IQ1M_DELTA : IQ1M_DELTA;
+-    const int16_t grid = int16_t(iq1s_grid[qs | ((qh & 7) << 8)]);
+-
+-    [[unroll]] for (int k = 0; k < 4; ++k) {
+-        store_a(col, k_pair + k, FLOAT_TYPEV2(dl * (bitfieldExtract(grid, 4 * k    , 2) + delta),
+-                                            dl * (bitfieldExtract(grid, 4 * k + 2, 2) + delta)));
+-
+-    }
+-#elif defined(DATA_A_IQ2_XXS)
+-    const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
+-    const uint k_pair = row * LOAD_VEC_A / 2;
+-
+-    const uint ib = idx / 32;
+-    const uint ib32 = (idx % 32) / 4;
+-    const uint ib8 = idx % 4;
+-
+-    const float d = float(data_a[ib].d);
+-    const uint qs = data_a[ib].qs[8 * ib32 + ib8];
+-    const uint signs = pack32(u8vec4(
+-        data_a[ib].qs[8*ib32 + 4],
+-        data_a[ib].qs[8*ib32 + 5],
+-        data_a[ib].qs[8*ib32 + 6],
+-        data_a[ib].qs[8*ib32 + 7]
+-    ));
+-    const FLOAT_TYPE db = FLOAT_TYPE(d * 0.25 * (0.5 + (signs >> 28)));
+-    const uint32_t sign7 = bitfieldExtract(signs, 7 * int(ib8), 7);
+-    const uint sign = sign7 | (bitCount(sign7) << 7);
+-    const uvec2 grid = iq2xxs_grid[qs];
+-    const vec4 grid0 = vec4(unpack8(grid.x));
+-    const vec4 grid1 = vec4(unpack8(grid.y));
+-
+-    store_a(col, k_pair, db * FLOAT_TYPEV2((sign &   1) != 0 ? -grid0.x : grid0.x,
+-                                            (sign &   2) != 0 ? -grid0.y : grid0.y));
+-
+-    store_a(col, k_pair + 1, db * FLOAT_TYPEV2((sign &   4) != 0 ? -grid0.z : grid0.z,
+-                                            (sign &   8) != 0 ? -grid0.w : grid0.w));
+-
+-    store_a(col, k_pair + 2, db * FLOAT_TYPEV2((sign &  16) != 0 ? -grid1.x : grid1.x,
+-                                            (sign &  32) != 0 ? -grid1.y : grid1.y));
+-
+-    store_a(col, k_pair + 3, db * FLOAT_TYPEV2((sign &  64) != 0 ? -grid1.z : grid1.z,
+-                                            (sign & 128) != 0 ? -grid1.w : grid1.w));
+-
+-#elif defined(DATA_A_IQ2_XS)
+-    const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
+-    const uint k_pair = row * LOAD_VEC_A / 2;
+-
+-    const uint ib = idx / 32;
+-    const uint ib32 = (idx % 32) / 4;
+-    const uint ib8 = idx % 4;
+-
+-    const float d = float(data_a[ib].d);
+-    const uint scale = (data_a[ib].scales[ib32] >> (2 * (ib8 & 2))) & 0xf;
+-    const FLOAT_TYPE db = FLOAT_TYPE(d * 0.25 * (0.5 + scale));
+-    const uint qs = data_a[ib].qs[4 * ib32 + ib8];
+-    const uint sign7 = qs >> 9;
+-    const uint sign = sign7 | (bitCount(sign7) << 7);
+-    const uvec2 grid = iq2xs_grid[qs & 511];
+-    const vec4 grid0 = vec4(unpack8(grid.x));
+-    const vec4 grid1 = vec4(unpack8(grid.y));
+-
+-    store_a(col, k_pair, db * FLOAT_TYPEV2((sign &   1) != 0 ? -grid0.x : grid0.x,
+-                                            (sign &   2) != 0 ? -grid0.y : grid0.y));
+-
+-    store_a(col, k_pair + 1, db * FLOAT_TYPEV2((sign &   4) != 0 ? -grid0.z : grid0.z,
+-                                            (sign &   8) != 0 ? -grid0.w : grid0.w));
+-
+-    store_a(col, k_pair + 2, db * FLOAT_TYPEV2((sign &  16) != 0 ? -grid1.x : grid1.x,
+-                                            (sign &  32) != 0 ? -grid1.y : grid1.y));
+-
+-    store_a(col, k_pair + 3, db * FLOAT_TYPEV2((sign &  64) != 0 ? -grid1.z : grid1.z,
+-                                            (sign & 128) != 0 ? -grid1.w : grid1.w));
+-
+-#elif defined(DATA_A_IQ2_S)
+-    const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
+-    const uint k_pair = row * LOAD_VEC_A / 2;
+-
+-    const uint ib = idx / 32;
+-    const uint ib8 = idx % 32;
+-    const uint ib32 = ib8 / 4;
+-
+-    const uint scale = (data_a[ib].scales[ib32] >> (2 * (ib8 & 2))) & 0xf;
+-    const uint qs = data_a[ib].qs[ib8];
+-    const uint qh = data_a[ib].qh[ib32];
+-    const uint qhshift = 2 * (ib8 % 4);
+-    const uint sign = data_a[ib].qs[QUANT_K_IQ2_S / 8 + ib8];
+-
+-    const float d = float(data_a[ib].d);
+-    const FLOAT_TYPE db = FLOAT_TYPE(d * 0.25 * (0.5 + scale));
+-    const uvec2 grid = iq2s_grid[qs | ((qh << (8 - qhshift)) & 0x300)];
+-    const vec4 grid0 = vec4(unpack8(grid.x));
+-    const vec4 grid1 = vec4(unpack8(grid.y));
+-
+-    store_a(col, k_pair, db * FLOAT_TYPEV2((sign &   1) != 0 ? -grid0.x : grid0.x,
+-                                            (sign &   2) != 0 ? -grid0.y : grid0.y));
+-
+-    store_a(col, k_pair + 1, db * FLOAT_TYPEV2((sign &   4) != 0 ? -grid0.z : grid0.z,
+-                                            (sign &   8) != 0 ? -grid0.w : grid0.w));
+-
+-    store_a(col, k_pair + 2, db * FLOAT_TYPEV2((sign &  16) != 0 ? -grid1.x : grid1.x,
+-                                            (sign &  32) != 0 ? -grid1.y : grid1.y));
+-
+-    store_a(col, k_pair + 3, db * FLOAT_TYPEV2((sign &  64) != 0 ? -grid1.z : grid1.z,
+-                                            (sign & 128) != 0 ? -grid1.w : grid1.w));
+-
+-#elif defined(DATA_A_IQ3_XXS)
+-    const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
+-    const uint k_pair = row * LOAD_VEC_A / 2;
+-
+-    const uint ib = idx / 64;
+-    const uint iqs = idx % 64;
+-    const uint is = QUANT_K_IQ3_XXS / 4 + 4 * (iqs / 8);
+-
+-    const float d = float(data_a[ib].d);
+-    const uint qs = data_a[ib].qs[iqs];
+-    const uint signs = pack32(u16vec2(
+-        data_a_packed16[ib].qs[is/2],
+-        data_a_packed16[ib].qs[is/2+1]
+-    ));
+-    const float db = d * 0.5 * (0.5 + (signs >> 28));
+-    const uint32_t sign7 = bitfieldExtract(signs, 7 * (int(iqs / 2) % 4), 7);
+-    const uint sign = (sign7 | (bitCount(sign7) << 7)) >> (4 * (idx % 2));
+-    const uint grid = iq3xxs_grid[qs];
+-    const vec4 v = db * vec4(unpack8(grid));
+-
+-    store_a(col, k_pair, FLOAT_TYPEV2((sign &   1) != 0 ? -v.x : v.x,
+-                                        (sign &   2) != 0 ? -v.y : v.y));
+-
+-    store_a(col, k_pair + 1, FLOAT_TYPEV2((sign &   4) != 0 ? -v.z : v.z,
+-                                        (sign &   8) != 0 ? -v.w : v.w));
+-
+-#elif defined(DATA_A_IQ3_S)
+-    const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
+-    const uint k_pair = row * LOAD_VEC_A / 2;
+-
+-    const uint ib = idx / 64;
+-    const uint iqs = idx % 64;
+-    const uint iqh = iqs / 8;
+-
+-    const float d = float(data_a[ib].d);
+-    const uint qs = data_a[ib].qs[iqs];
+-    const uint qh = data_a[ib].qh[iqh];
+-    const int8_t sign = int8_t(data_a[ib].signs[iqs / 2] >> (4 * (idx % 2)));
+-    const uint scale = data_a[ib].scales[iqs / 16];
+-    const i8vec2 sign01 = i8vec2(1 - (2 & i8vec2(sign << 1, sign)));
+-    const float db = d * (1 + 2 * ((scale >> (4 * (iqh & 1))) & 0xf));
+-    const uint32_t grid = iq3s_grid[qs | ((qh << (8 - (iqs % 8))) & 256)];
+-    const vec4 v = db * vec4(unpack8(grid));
+-
+-    store_a(col, k_pair, FLOAT_TYPEV2((sign &   1) != 0 ? -v.x : v.x,
+-                                        (sign &   2) != 0 ? -v.y : v.y));
+-
+-    store_a(col, k_pair + 1, FLOAT_TYPEV2((sign &   4) != 0 ? -v.z : v.z,
+-                                        (sign &   8) != 0 ? -v.w : v.w));
+-
+-#elif defined(DATA_A_IQ4_XS)
+-    const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
+-    const uint k_pair = row * LOAD_VEC_A / 4;
+-
+-    const uint ib = idx / 32;
+-    const uint ib32 = (idx % 32) / 4;
+-    const uint iq = 4 * ib32 + (idx % 4);
+-
+-    const uint sl = (data_a[ib].scales_l[ib32/2] >> (4 * (ib32 & 1))) & 0xF;
+-    const uint sh = ((data_a[ib].scales_h) >> (2 * ib32)) & 3;
+-    const float d = float(data_a[ib].d);
+-    const float dl = d * float(int(sl | (sh << 4)) - 32);
+-    const uint vui = uint(data_a_packed32[ib].qs[iq]);
+-
+-    const u8vec4 qs0 = unpack8( vui       & 0x0F0F0F0F);
+-    const u8vec4 qs1 = unpack8((vui >> 4) & 0x0F0F0F0F);
+-    const vec4 v0 = dl * vec4(kvalues_iq4nl[qs0.x], kvalues_iq4nl[qs0.y], kvalues_iq4nl[qs0.z], kvalues_iq4nl[qs0.w]);
+-    const vec4 v1 = dl * vec4(kvalues_iq4nl[qs1.x], kvalues_iq4nl[qs1.y], kvalues_iq4nl[qs1.z], kvalues_iq4nl[qs1.w]);
+-
+-    store_a(col, k_pair,     FLOAT_TYPEV2(v0.xy));
+-    store_a(col, k_pair + 1, FLOAT_TYPEV2(v0.zw));
+-    store_a(col, k_pair + 8, FLOAT_TYPEV2(v1.xy));
+-    store_a(col, k_pair + 9, FLOAT_TYPEV2(v1.zw));
+-
+-#elif defined(DATA_A_IQ4_NL)
+-    const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
+-    const uint k_pair = row * LOAD_VEC_A / 4;
+-
+-    const uint ib = idx / 8;
+-    const uint iqs = idx & 0x07;
+-
+-    const FLOAT_TYPE d = FLOAT_TYPE(data_a_packed16[ib].d);
+-    const uint vui = uint(data_a_packed16[ib].qs[iqs]);
+-
+-    store_a(col, k_pair, d * FLOAT_TYPEV2(kvalues_iq4nl[vui & 0xF],
+-                                            kvalues_iq4nl[bitfieldExtract(vui, 8, 4)]));
+-
+-    store_a(col, k_pair + 8, d * FLOAT_TYPEV2(kvalues_iq4nl[bitfieldExtract(vui, 4, 4)],
+-                                            kvalues_iq4nl[vui >> 12]));
+-
+-#elif defined(DATA_A_MXFP4)
+-    const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
+-    const uint k_pair = row * LOAD_VEC_A / 4;
+-
+-    const uint ib = idx / 8;
+-    const uint iqs = (idx & 0x07) * 2;
+-
+-    const uint vui = uint(data_a[ib].qs[iqs]);
+-    const uint vui2 = uint(data_a[ib].qs[iqs+1]);
+-
+-#ifdef USE_OCP_FP4
+-    const float d = e8m0_to_fp32(data_a[ib].e);
+-    const u8vec2 packed = u8vec2(vui, vui2);
+-    store_a(col, k_pair, FLOAT_TYPEV2(bitcastExtractfe2m1EXT(packed, 0u)) * FLOAT_TYPE(d));
+-    store_a(col, k_pair + 8, FLOAT_TYPEV2(bitcastExtractfe2m1EXT(packed, 4u)) * FLOAT_TYPE(d));
+-#else
+-    const float d = e8m0_to_fp32(data_a[ib].e) * 0.5;
+-    store_a(col, k_pair, FLOAT_TYPEV2(kvalues_mxfp4[vui  & 0xF] * d,
+-                                        kvalues_mxfp4[vui2 & 0xF] * d));
+-
+-    store_a(col, k_pair + 8, FLOAT_TYPEV2(kvalues_mxfp4[vui  >>  4] * d,
+-                                        kvalues_mxfp4[vui2 >>  4] * d));
+-
+-#endif
+-#elif defined(DATA_A_NVFP4)
+-    const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
+-    const uint eff_row = (row & 3) + (row & ~3) * 2;
+-
+-    const uint ib = idx / 16u;
+-    const uint sub = (idx & 0xC) >> 2;
+-    const uint iqs = (idx & 0xF) * 2;
+-    const uint vui = uint(data_a[ib].qs[iqs]);
+-    const uint vui2 = uint(data_a[ib].qs[iqs+1]);
+-
+-#ifdef USE_OCP_FP4
+-    const FLOAT_TYPE d = FLOAT_TYPE(ue4m3_from_bits(data_a[ib].d[sub]));
+-    const u8vec2 packed = u8vec2(vui, vui2);
+-    store_a(col, eff_row,     FLOAT_TYPEV2(bitcastExtractfe2m1EXT(packed, 0u)) * d);
+-    store_a(col, eff_row + 4, FLOAT_TYPEV2(bitcastExtractfe2m1EXT(packed, 4u)) * d);
+-#else
+-    const float d = ue4m3_to_fp32(data_a[ib].d[sub]) * 0.5;
+-    store_a(col, eff_row,     FLOAT_TYPEV2(kvalues_mxfp4[vui  & 0xF] * d,
+-                                            kvalues_mxfp4[vui2 & 0xF] * d));
+-    store_a(col, eff_row + 4, FLOAT_TYPEV2(kvalues_mxfp4[vui  >>  4] * d,
+-                                            kvalues_mxfp4[vui2 >>  4] * d));
+-#endif
+-#elif defined(DATA_A_F8_E4M3)
+-#if LOAD_VEC_A == 4
+-            if (ALIGNED != 0) {
+-                const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
+-                const uint k_pair = row * LOAD_VEC_A / 2;
+-                FLOAT_TYPEV4 aa = FLOAT_TYPEV4(e4m3_to_fp32(data_a[idx]));
+-                store_a(col, k_pair,     aa.xy);
+-                store_a(col, k_pair + 1, aa.zw);
+-                return;
+-            }
+-#endif
+-            const uint idx = pos_a + col * p.stride_a + row * 2;
+-            if (idx_m < p.M && block + row * 2 + 1 < end_k) {
+-                store_a(col, row, FLOAT_TYPEV2(e4m3_to_fp32(data_a_scalar[idx]),
+-                                               e4m3_to_fp32(data_a_scalar[idx + 1])));
+-            } else if (idx_m < p.M && block + row * 2 < end_k) {
+-                store_a(col, row, FLOAT_TYPEV2(e4m3_to_fp32(data_a_scalar[idx]), 0.0f));
+-            } else {
+-                store_a(col, row, FLOAT_TYPEV2(0.0f));
+-            }
+-#else
+-    if (MmTypeA == GGML_TYPE_Q4_0) {
+-        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
+-        const uint k_pair = row * mm_load_vec_a() / 4;
+-
+-        const uint ib = idx / 4;
+-        const uint iqs = idx & 0x03;
+-
+-        const float d = float(a_q4_0_p16.data[ib].d);
+-        const uint vui = uint(a_q4_0_p16.data[ib].qs[2*iqs]) | (uint(a_q4_0_p16.data[ib].qs[2*iqs + 1]) << 16);
+-        const vec4 v0 = (vec4(unpack8(vui & 0x0F0F0F0F)) - 8.0f) * d;
+-        const vec4 v1 = (vec4(unpack8((vui >> 4) & 0x0F0F0F0F)) - 8.0f) * d;
+-
+-        store_a(col, k_pair, FLOAT_TYPEV2(v0.xy));
+-        store_a(col, k_pair + 1, FLOAT_TYPEV2(v0.zw));
+-        store_a(col, k_pair + 8, FLOAT_TYPEV2(v1.xy));
+-        store_a(col, k_pair + 9, FLOAT_TYPEV2(v1.zw));
+-    } else if (MmTypeA == GGML_TYPE_Q4_1) {
+-        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
+-        const uint k_pair = row * mm_load_vec_a() / 4;
+-
+-        const uint ib = idx / 4;
+-        const uint iqs = idx & 0x03;
+-
+-        const vec2 dm = vec2(a_q4_1_p32.data[ib].dm);
+-        const uint vui = a_q4_1_p32.data[ib].qs[iqs];
+-        const vec4 v0 = vec4(unpack8(vui & 0x0F0F0F0F)) * dm.x + dm.y;
+-        const vec4 v1 = vec4(unpack8((vui >> 4) & 0x0F0F0F0F)) * dm.x + dm.y;
+-
+-        store_a(col, k_pair, FLOAT_TYPEV2(v0.xy));
+-        store_a(col, k_pair + 1, FLOAT_TYPEV2(v0.zw));
+-        store_a(col, k_pair + 8, FLOAT_TYPEV2(v1.xy));
+-        store_a(col, k_pair + 9, FLOAT_TYPEV2(v1.zw));
+-    } else if (MmTypeA == GGML_TYPE_Q5_0) {
+-        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
+-        const uint k_pair = row * mm_load_vec_a() / 4;
+-
+-        const uint ib = idx / 8;
+-        const uint iqs = idx & 0x07;
+-
+-        const float d = float(a_q5_0_p16.data[ib].d);
+-        const uint uint_qh = uint(a_q5_0_p16.data[ib].qh[1]) << 16 | uint(a_q5_0_p16.data[ib].qh[0]);
+-        const ivec2 qh0 = ivec2(((uint_qh >> 2*iqs) << 4) & 0x10, (uint_qh >> (2*iqs + 12)) & 0x10);
+-        const ivec2 qh1 = ivec2(((uint_qh >> (2*iqs + 1)) << 4) & 0x10, (uint_qh >> (2*iqs + 13)) & 0x10);
+-
+-        const uint vui = uint(a_q5_0_p16.data[ib].qs[iqs]);
+-        const vec4 v = (vec4((vui & 0xF) | qh0.x, ((vui >> 4) & 0xF) | qh0.y, ((vui >> 8) & 0xF) | qh1.x, (vui >> 12) | qh1.y) - 16.0f) * d;
+-
+-        store_a(col, k_pair, FLOAT_TYPEV2(v.xz));
+-        store_a(col, k_pair + 8, FLOAT_TYPEV2(v.yw));
+-    } else if (MmTypeA == GGML_TYPE_Q5_1) {
+-        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
+-        const uint k_pair = row * mm_load_vec_a() / 4;
+-
+-        const uint ib = idx / 4;
+-        const uint iqs = idx & 0x03;
+-
+-        const vec2 dm = vec2(a_q5_1_p32.data[ib].dm);
+-        const uint uint_qh = a_q5_1_p32.data[ib].qh;
+-        const uvec2 qh0 = uvec2(((uint_qh >> 4*iqs) << 4) & 0x10, (uint_qh >> (4*iqs + 12)) & 0x10);
+-        const uvec2 qh1 = uvec2(((uint_qh >> (4*iqs + 1)) << 4) & 0x10, (uint_qh >> (4*iqs + 13)) & 0x10);
+-        const uvec2 qh2 = uvec2(((uint_qh >> (4*iqs + 2)) << 4) & 0x10, (uint_qh >> (4*iqs + 14)) & 0x10);
+-        const uvec2 qh3 = uvec2(((uint_qh >> (4*iqs + 3)) << 4) & 0x10, (uint_qh >> (4*iqs + 15)) & 0x10);
+-
+-        const uint vui = a_q5_1_p32.data[ib].qs[iqs];
+-        const vec4 v0 = vec4((vui & 0xF) | qh0.x, ((vui >> 4) & 0xF) | qh0.y, ((vui >> 8) & 0xF) | qh1.x, ((vui >> 12) & 0xF) | qh1.y) * dm.x + dm.y;
+-        const vec4 v1 = vec4(((vui >> 16) & 0xF) | qh2.x, ((vui >> 20) & 0xF) | qh2.y, ((vui >> 24) & 0xF) | qh3.x, ((vui >> 28) & 0xF) | qh3.y) * dm.x + dm.y;
+-
+-        store_a(col, k_pair, FLOAT_TYPEV2(v0.xz));
+-        store_a(col, k_pair + 1, FLOAT_TYPEV2(v1.xz));
+-        store_a(col, k_pair + 8, FLOAT_TYPEV2(v0.yw));
+-        store_a(col, k_pair + 9, FLOAT_TYPEV2(v1.yw));
+-    } else if (MmTypeA == GGML_TYPE_Q8_0) {
+-        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
+-        const uint k_pair = row * mm_load_vec_a() / 2;
+-
+-        const uint ib = idx / 8;
+-        const uint iqs = idx & 0x07;
+-
+-        const float d = float(a_q8_0_p16.data[ib].d);
+-        const i8vec2 v0 = unpack8(int32_t(a_q8_0_p16.data[ib].qs[2*iqs])).xy; // vec4 used due to #12147
+-        const i8vec2 v1 = unpack8(int32_t(a_q8_0_p16.data[ib].qs[2*iqs + 1])).xy;
+-        const vec4 v = vec4(v0.x, v0.y, v1.x, v1.y) * d;
+-
+-        store_a(col, k_pair, FLOAT_TYPEV2(v.xy));
+-        store_a(col, k_pair + 1, FLOAT_TYPEV2(v.zw));
+-    } else if (MmTypeA == GGML_TYPE_Q1_0) {
+-        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
+-        const uint k_pair = row * mm_load_vec_a() / 2;
+-
+-        const uint ib = idx / 16;
+-        const uint iqs = idx & 0xfu;
+-
+-        const float d = float(a_q1_0.data[ib].d);
+-        const uint bits = uint(a_q1_0.data[ib].qs[iqs]);
+-
+-        store_a(col, k_pair, FLOAT_TYPEV2((bits & 0x01u) != 0u ? d : -d, (bits & 0x02u) != 0u ? d : -d));
+-        store_a(col, k_pair + 1, FLOAT_TYPEV2((bits & 0x04u) != 0u ? d : -d, (bits & 0x08u) != 0u ? d : -d));
+-        store_a(col, k_pair + 2, FLOAT_TYPEV2((bits & 0x10u) != 0u ? d : -d, (bits & 0x20u) != 0u ? d : -d));
+-        store_a(col, k_pair + 3, FLOAT_TYPEV2((bits & 0x40u) != 0u ? d : -d, (bits & 0x80u) != 0u ? d : -d));
+-    } else if (MmTypeA == GGML_TYPE_Q2_0) {
+-        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
+-        const uint k_pair = row * mm_load_vec_a() / 2;
+-
+-        const uint ib = idx / 16;
+-        const uint iqs = idx & 0xfu;
+-
+-        const FLOAT_TYPE d = FLOAT_TYPE(a_q2_0.data[ib].d);
+-        const uint bits = uint(a_q2_0.data[ib].qs[iqs]);
+-
+-        store_a(col, k_pair, d * (FLOAT_TYPEV2(bits & 3u, (bits >> 2u) & 3u) - FLOAT_TYPEV2(1.0f)));
+-        store_a(col, k_pair + 1, d * (FLOAT_TYPEV2((bits >> 4u) & 3u, bits >> 6u) - FLOAT_TYPEV2(1.0f)));
+-    } else if (MmTypeA == GGML_TYPE_Q2_K) {
+-        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
+-        const uint k_pair = row * mm_load_vec_a() / 2;
+-
+-        const uint ib = idx / 64;                          // 4 values per idx
+-        const uint iqs = (idx % 64) * 2;                   // 0,2,4..126
+-
+-        const uint qsi = (iqs / 64) * 16 + (iqs % 16);     // 0..15
+-        const uint scalesi = iqs / 8;                      // 0..15
+-        const uint qsshift = ((iqs % 64) / 16) * 2;        // 0,2,4,6
+-
+-        const vec4 qs = vec4(unpack8((a_q2_k_p32.data[ib].qs[qsi / 2] >> qsshift) & 0x03030303));
+-        const uint scales = a_q2_k.data[ib].scales[scalesi];
+-        const vec2 dm = vec2(a_q2_k.data[ib].dm);
+-
+-        const vec4 v = dm.x * float(scales & 0xF) * qs - dm.y * float(scales >> 4);
+-
+-        store_a(col, k_pair, FLOAT_TYPEV2(v.xy));
+-        store_a(col, k_pair + 1, FLOAT_TYPEV2(v.zw));
+-    } else if (MmTypeA == GGML_TYPE_Q3_K) {
+-        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
+-        const uint k_pair = row * mm_load_vec_a() / 2;
+-
+-        const uint ib = idx / 128;                   // 2 values per idx
+-        const uint iqs = idx % 128;                  // 0..127
+-
+-        const uint n = iqs / 64;                     // 0,1
+-        const uint qsi = n * 32 + (iqs % 16) * 2;    // 0,2,4..62
+-        const uint hmi =          (iqs % 16) * 2;    // 0,2,4..30
+-        const uint j = (iqs % 64) / 4;               // 0..3
+-        const uint is = iqs / 8;                     // 0..15
+-        const uint halfsplit = ((iqs % 64) / 16);    // 0,1,2,3
+-        const uint qsshift = halfsplit * 2;          // 0,2,4,6
+-
+-        const int8_t us = int8_t(((a_q3_k.data[ib].scales[is % 8] >> (4 * int(is / 8))) & 0xF)
+-                                | (((a_q3_k.data[ib].scales[8 + (is % 4)] >> (2 * int(is / 4))) & 3) << 4));
+-        const float dl = float(a_q3_k.data[ib].d) * float(us - 32);
+-
+-        const vec2 qs = vec2(unpack8((uint(a_q3_k_p16.data[ib].qs[qsi / 2]) >> qsshift) & 0x0303).xy);
+-        const vec2 hm = vec2(unpack8(((uint(a_q3_k_p16.data[ib].hmask[hmi / 2]) >> (4 * n + halfsplit)) & 0x0101 ^ 0x0101) << 2).xy);
+-
+-        store_a(col, k_pair, FLOAT_TYPEV2(dl * (qs.x - hm.x),
+-                                        dl * (qs.y - hm.y)));
+-
+-    } else if (MmTypeA == GGML_TYPE_Q4_K) {
+-        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
+-        const uint k_pair = row * mm_load_vec_a() / 2;
+-
+-        const uint ib = idx / 64;                  // 4 values per idx
+-        const uint iqs = (idx % 64) * 2;           // 0,2,4..126
+-
+-        const uint n = iqs / 32;                   // 0,1,2,3
+-        const uint b = (iqs % 32) / 16;            // 0,1
+-        const uint is = 2 * n + b;                 // 0..7
+-        const uint qsi = n * 32 + (iqs % 16) * 2;  // 0,2,4..126
+-
+-        const vec2 loadd = vec2(a_q4_k.data[ib].dm);
+-
+-        const uvec3 scales = uvec3(a_q4_k_p32.data[ib].scales[0],
+-                                    a_q4_k_p32.data[ib].scales[1],
+-                                    a_q4_k_p32.data[ib].scales[2]);
+-        const uint scalesoffs = (is & 3) * 8;
+-
+-        const uint scidx0 = (is < 4) ? 0 : 2;
+-        const uint scidxshift0 = scalesoffs;
+-        const uint scidxshift1 = (is < 4) ? scalesoffs : scalesoffs + 2;
+-        const uint mbidx0 = (is < 4) ? 1 : 2;
+-        const uint mbidxshift0 = (is < 4) ? scalesoffs : scalesoffs + 4;
+-        const uint mbidxshift1 = (is < 4) ? scalesoffs : scalesoffs + 2;
+-
+-        const uint8_t sc    = uint8_t(((scales[scidx0] >> scidxshift0) & 0xF) | ((scales[0] >> scidxshift1) & 0x30));
+-        const uint8_t mbyte = uint8_t(((scales[mbidx0] >> mbidxshift0) & 0xF) | ((scales[1] >> mbidxshift1) & 0x30));
+-
+-        const float d = loadd.x * sc;
+-        const float m = -loadd.y * mbyte;
+-
+-        const vec4 q = vec4(unpack8((a_q4_k_p32.data[ib].qs[qsi / 4] >> (b * 4)) & 0x0F0F0F0F));
+-
+-        store_a(col, k_pair, FLOAT_TYPEV2(fma(d, q.x, m), fma(d, q.y, m)));
+-        store_a(col, k_pair + 1, FLOAT_TYPEV2(fma(d, q.z, m), fma(d, q.w, m)));
+-    } else if (MmTypeA == GGML_TYPE_Q5_K) {
+-        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
+-        const uint k_pair = row * mm_load_vec_a() / 2;
+-
+-        const uint ib = idx / 64;                  // 4 values per idx
+-        const uint iqs = (idx % 64) * 2;           // 0,2,4..126
+-
+-        const uint n = iqs / 32;                   // 0,1,2,3
+-        const uint b = (iqs % 32) / 16;            // 0,1
+-        const uint is = 2 * n + b;                 // 0..7
+-        const uint qsi = n * 32 + (iqs % 16) * 2;  // 0,2,4..126
+-        const uint qhi = (iqs % 16) * 2;           // 0,2,4..30
+-
+-        const vec2 loadd = vec2(a_q5_k.data[ib].dm);
+-
+-        const uvec3 scales = uvec3(a_q5_k_p32.data[ib].scales[0],
+-                                    a_q5_k_p32.data[ib].scales[1],
+-                                    a_q5_k_p32.data[ib].scales[2]);
+-        const uint scalesoffs = (is & 3) * 8;
+-
+-        const uint scidx0 = (is < 4) ? 0 : 2;
+-        const uint scidxshift0 = scalesoffs;
+-        const uint scidxshift1 = (is < 4) ? scalesoffs : scalesoffs + 2;
+-        const uint mbidx0 = (is < 4) ? 1 : 2;
+-        const uint mbidxshift0 = (is < 4) ? scalesoffs : scalesoffs + 4;
+-        const uint mbidxshift1 = (is < 4) ? scalesoffs : scalesoffs + 2;
+-
+-        const uint8_t sc    = uint8_t(((scales[scidx0] >> scidxshift0) & 0xF) | ((scales[0] >> scidxshift1) & 0x30));
+-        const uint8_t mbyte = uint8_t(((scales[mbidx0] >> mbidxshift0) & 0xF) | ((scales[1] >> mbidxshift1) & 0x30));
+-
+-        const float d = loadd.x * sc;
+-        const float m = -loadd.y * mbyte;
+-
+-        const uint qs = (a_q5_k_p32.data[ib].qs[qsi / 4] >> (b * 4)) & 0x0F0F0F0F;
+-        const uint qh = ((a_q5_k_p32.data[ib].qh[qhi / 4] >> (iqs / 16)) & 0x01010101) << 4;
+-        const vec4 q = vec4(unpack8(qs | qh));
+-
+-        store_a(col, k_pair, FLOAT_TYPEV2(fma(d, q.x, m), fma(d, q.y, m)));
+-        store_a(col, k_pair + 1, FLOAT_TYPEV2(fma(d, q.z, m), fma(d, q.w, m)));
+-    } else if (MmTypeA == GGML_TYPE_Q6_K) {
+-        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
+-        const uint k_pair = row * mm_load_vec_a() / 2;
+-
+-        const uint ib = idx / 128;                  // 2 values per idx
+-        const uint iqs = idx % 128;                 // 0..127
+-
+-        const uint n = iqs / 64;                    // 0,1
+-        const uint b = ((iqs % 64) / 32) * 4;       // 0,4
+-        const uint is_b = (iqs % 16) / 8;           // 0,1
+-        const uint qhshift = ((iqs % 64) / 16) * 2; // 0,2,4,6
+-        const uint is = 8 * n + qhshift + is_b;     // 0..15
+-        const uint qsi = n * 32 + (iqs % 32);       // 0..63
+-        const uint qhi = n * 16 + (iqs % 16);       // 0..31
+-
+-        const float dscale = float(a_q6_k.data[ib].d) * float(a_q6_k.data[ib].scales[is]);
+-
+-        const uint ql = (uint(a_q6_k_p16.data[ib].ql[qsi]) >> b) & 0x0F0F;
+-        const uint qh = (uint(a_q6_k_p16.data[ib].qh[qhi]) >> qhshift) & 0x0303;
+-        const vec2 q = (vec2(unpack8(ql | (qh << 4)).xy) - 32) * dscale;
+-
+-        store_a(col, k_pair, FLOAT_TYPEV2(q.x, q.y));
+-    } else if (MmTypeA == GGML_TYPE_TQ1_0) {
+-        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
+-
+-        const uint ib  = idx / 128;                        // 2 values per idx
+-        const uint iqs = (idx % 128) * 2;                  // elem 0,2,4..254
+-
+-        const float d = float(a_tq1_0.data[ib].d);
+-        vec2 v;
+-        for (uint kk = 0u; kk < 2u; ++kk) {
+-            const uint e = iqs + kk;
+-            const uint bidx = tq1_0_byte_of(e);
+-            const uint qbyte = uint(bidx < 48u ? a_tq1_0.data[ib].qs[bidx]
+-                                               : a_tq1_0.data[ib].qh[bidx - 48u]);
+-            v[kk] = d * (float(tq1_0_trit(qbyte, tq1_0_digit_of(e))) - 1.0);
+-        }
+-
+-        const uint k_pair = row * mm_load_vec_a() / 2;
+-        store_a(col, k_pair, FLOAT_TYPEV2(v.xy));
+-    } else if (MmTypeA == GGML_TYPE_TQ2_0) {
+-        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
+-
+-        const uint ib = idx / 128;                         // 2 values per idx
+-        const uint iqs = (idx % 128) * 2;                  // elem 0,2,4..254
+-
+-        const uint qsi   = (iqs / 128) * 32 + (iqs % 32);  // byte pair start
+-        const uint shift = 2 * ((iqs % 128) / 32);         // 0,2,4,6
+-
+-        const uvec2 qs = uvec2(a_tq2_0.data[ib].qs[qsi], a_tq2_0.data[ib].qs[qsi + 1]);
+-        const float d = float(a_tq2_0.data[ib].d);
+-
+-        const vec2 v = d * (vec2((qs >> shift) & 3) - 1.0);
+-
+-        const uint k_pair = row * mm_load_vec_a() / 2;
+-        store_a(col, k_pair, FLOAT_TYPEV2(v.xy));
+-    }
+-#endif
+-}
+-
+-#if defined(X5_MM_ID) && defined(DATA_A_IQ3_S)
+-// one invocation decodes 16 consecutive weights of a row
+-void x5_load_a_iq3s(const uint pos_a) {
+-    [[unroll]] for (uint l = 0; l < 2 * BM; l += BLOCK_SIZE) {
+-        const uint t    = gl_LocalInvocationID.x + l;
+-        if (t >= 2 * BM) {
+-            continue;
+-        }
+-        const uint m    = t >> 1;
+-        const uint half_bk = t & 1;
+-        const uint idx  = pos_a + m * p.stride_a / LOAD_VEC_A + 4 * half_bk; // in vectors of 4 weights
+-        const uint ib   = idx / 64;
+-        const uint hs   = (idx % 64) / 4;                                    // 16 of these per block of 256 weights
+-
+-        const uint qs0  = uint(data_a_packed16[ib].qs[2 * hs]);
+-        const uint qs1  = uint(data_a_packed16[ib].qs[2 * hs + 1]);
+-        const uint sg   = uint(data_a_packed16[ib].signs[hs]);               // bit i: weight i is negative
+-        const uint qh   = uint(data_a[ib].qh[hs / 2]) >> (4 * (hs & 1));     // ninth bits of the 4 grid indices
+-        const uint sc   = (uint(data_a[ib].scales[hs / 4]) >> (4 * ((hs / 2) & 1))) & 0xF;
+-        const float db  = float(data_a[ib].d) * float(1 + 2 * sc);
+-
+-        const uint g[4] = uint[4](iq3s_grid[(qs0 & 0xFF) | ((qh << 8) & 0x100)],
+-                                  iq3s_grid[(qs0 >> 8)   | ((qh << 7) & 0x100)],
+-                                  iq3s_grid[(qs1 & 0xFF) | ((qh << 6) & 0x100)],
+-                                  iq3s_grid[(qs1 >> 8)   | ((qh << 5) & 0x100)]);
+-
+-        [[unroll]] for (uint j = 0; j < 4; ++j) {
+-            const vec4 v = db * vec4(unpack8(g[j]));
+-            const uint s = sg >> (4 * j);
+-            store_a(m, 8 * half_bk + 2 * j,     FLOAT_TYPEV2((s & 1) != 0 ? -v.x : v.x, (s & 2) != 0 ? -v.y : v.y));
+-            store_a(m, 8 * half_bk + 2 * j + 1, FLOAT_TYPEV2((s & 4) != 0 ? -v.z : v.z, (s & 8) != 0 ? -v.w : v.w));
+-        }
+-    }
+-}
+-#endif
++#include "mul_mm_a_funcs.glsl"
+ 
+ #if !defined(MUL_MAT_ID)
+ void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uint idx_n, const uint block, const uint end_k) {
+@@ -781,3 +102,4 @@ void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uin
+     }
+ }
+ #endif
++
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 32b7b26..135aacc 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -662,6 +662,9 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
+             if (matmul_id_type == MatMulIdType::SUBGROUP && coopmat && !coopmat2 && fp16 && !f16acc && !dot2 &&
+                 (tname == "iq3_s" || tname == "iq3_xxs" || tname == "iq2_s" || tname == "iq2_xs" || tname == "iq2_xxs" || tname == "iq1_m")) {
+                 string_to_spv("x5_mm_id_" + tname + "_f32", source_name, merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"LOAD_VEC_A", lva}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f32}, {"B_TYPE_SCALAR", "float"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"X5_MM_ID", "1"}}), fp16, coopmat, coopmat2, f16acc);
++
++                // x5: the two expert matrices and the GLU over their results in one pass, see X5_GLU in mul_mm.comp
++                string_to_spv("x5_mm_id_glu_" + tname + "_f32", source_name, merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"LOAD_VEC_A", lva}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f32}, {"B_TYPE_SCALAR", "float"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"X5_MM_ID", "1"}, {"X5_GLU", "1"}}), fp16, coopmat, coopmat2, f16acc);
+             }
+ 
+ #if defined(GGML_VULKAN_FLOAT_E2M1_GLSLC_SUPPORT) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 42fd0e9..5ed9ba1 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -7785,6 +7785,84 @@ struct test_mul_mat_id_fusion : public test_case {
+     }
+ };
+ 
++// MUL_MAT_ID over the gate and up weights of an expert slot and the swiglu of their results,
++// the MoE FFN one x5_mm_id_glu pass computes (see ggml_vk_can_fuse_x5_moe_glu)
++struct test_x5_moe_glu : public test_case {
++    const ggml_type type_a;
++    const ggml_type type_b;
++    const int n_mats;
++    const int n_used;
++    const bool b; // broadcast b matrix
++    const int64_t m;
++    const int64_t n;
++    const int64_t k;
++    const bool skip; // set some ids to a negative value
++
++    std::string vars() override {
++        return VARS_TO_STR9(type_a, type_b, n_mats, n_used, b, m, n, k, skip);
++    }
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "X5_MOE_GLU";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    double max_nmse_err() override {
++        return 5e-4;
++    }
++
++    uint64_t op_flops(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return 2 * 2 * m * k * n * n_used; // gate and up
++    }
++
++    test_x5_moe_glu(ggml_type type_a = GGML_TYPE_IQ3_S, ggml_type type_b = GGML_TYPE_F32,
++            int n_mats = 16, int n_used = 8, bool b = true,
++            int64_t m = 512, int64_t n = 64, int64_t k = 2048, bool skip = false)
++        : type_a(type_a), type_b(type_b), n_mats(n_mats), n_used(n_used), b(b),
++            m(m), n(n), k(k), skip(skip) {
++            GGML_ASSERT(n_used <= n_mats);
++        }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        // both multiplies read the same cur and ids, so one pass over the experts is enough
++        ggml_tensor * gate_w = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
++        ggml_set_name(gate_w, "gate_w");
++        ggml_tensor * up_w = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
++        ggml_set_name(up_w, "up_w");
++
++        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
++        ggml_set_name(ids, "ids");
++        if (n_used != n_mats) {
++            ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
++            ggml_set_name(ids, "view_of_ids");
++        }
++
++        ggml_tensor * b = ggml_new_tensor_3d(ctx, type_b, k, this->b ? 1 : n_used, n);
++        ggml_set_name(b, "b");
++
++        ggml_tensor * gate = ggml_mul_mat_id(ctx, gate_w, b, ids);
++        ggml_set_name(gate, "gate");
++        ggml_tensor * up = ggml_mul_mat_id(ctx, up_w, b, ids);
++        ggml_set_name(up, "up");
++
++        ggml_tensor * out = ggml_swiglu_split(ctx, gate, up);
++        ggml_set_name(out, "out");
++
++        return out;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        init_mul_mat_id_tensors(ctx, n_mats, skip);
++    }
++
++    void reinit_perf_iter(ggml_context * ctx) override {
++        init_mul_mat_id_ids(ctx, n_mats, skip);
++    }
++};
++
+ struct test_mul_mat_id_shared : public test_case {
+     const ggml_type type;
+     const int64_t n;
+@@ -13353,6 +13431,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_IQ3_S, GGML_TYPE_F32,  16, 4, false,  128,  33, 256, 1, true));
+     test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_IQ3_S, GGML_TYPE_F32,  16, 8, false, 2048,  64, 512, 1, true, true));
+ 
++    // gate and up of one expert slot with the swiglu of their results, fused in one x5_mm_id_glu pass
++    for (ggml_type type : {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ1_M}) {
++        test_cases.emplace_back(new test_x5_moe_glu(type, GGML_TYPE_F32,  16, 8, true, 512,   64, 2048));
++    }
++    test_cases.emplace_back(new test_x5_moe_glu(GGML_TYPE_IQ3_S, GGML_TYPE_F32, 256, 8, true, 512, 1024, 2048));
++    test_cases.emplace_back(new test_x5_moe_glu(GGML_TYPE_IQ3_S, GGML_TYPE_F32, 256, 8, true, 512,   33, 2048));
++    test_cases.emplace_back(new test_x5_moe_glu(GGML_TYPE_IQ3_S, GGML_TYPE_F32,  16, 8, true, 512,   64, 2048, true));
++
+     // glu ops
+     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
+         for (int v : {0, 1}) {
+-- 
+2.53.0
+

@@ -1,0 +1,51 @@
+From 13bd0208ccfec6c554bcc7a18b7db6144444352c Mon Sep 17 00:00:00 2001
+From: rrenz80 <lorenzo.mirgaldi@gmail.com>
+Date: Sat, 12 Dec 2026 09:42:23 +0100
+Subject: [PATCH 18/19] vulkan: perf logger prints shapes for UNARY and GLU
+ (diagnostic only, written by qwen3.8-flash-next)
+
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 27 ++++++++++++++++++++++++++-
+ 1 file changed, 26 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 5d69e31..56ace4b 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -20772,7 +20772,32 @@ std::string vk_perf_logger::get_node_fusion_name(const ggml_tensor * node, const
+         fusion_str = fusion_name + std::string(" ");
+     }
+     if (node->op == GGML_OP_UNARY) {
+-        return fusion_str + ggml_unary_op_name(ggml_get_unary_op(node));
++        // task 25 diagnostic (study, not for commit): SIGMOID/SILU/SOFTPLUS print as one family with
++        // no shapes, so the profile cannot say which chain each call belongs to. Same shape strings
++        // as the copy/elementwise branch below.
++        std::string name = std::string(ggml_unary_op_name(ggml_get_unary_op(node))) + " dst(" +
++            std::to_string(node->ne[0]) + "," + std::to_string(node->ne[1]) + "," +
++            std::to_string(node->ne[2]) + "," + std::to_string(node->ne[3]) + ")";
++        if (node->src[0] != nullptr) {
++            name += " s0(" + std::to_string(node->src[0]->ne[0]) + "," + std::to_string(node->src[0]->ne[1]) + "," +
++                    std::to_string(node->src[0]->ne[2]) + "," + std::to_string(node->src[0]->ne[3]) + ")" +
++                    (ggml_is_contiguous(node->src[0]) ? "" : " nc");
++        }
++        return fusion_str + name;
++    }
++    if (node->op == GGML_OP_GLU) {
++        // task 25 diagnostic: same reason as UNARY above
++        std::string name = std::string(ggml_op_name(node->op)) + " dst(" +
++            std::to_string(node->ne[0]) + "," + std::to_string(node->ne[1]) + "," +
++            std::to_string(node->ne[2]) + "," + std::to_string(node->ne[3]) + ")";
++        for (int s = 0; s < 2; ++s) {
++            if (node->src[s] != nullptr) {
++                name += " s" + std::to_string(s) + "(" + std::to_string(node->src[s]->ne[0]) + "," +
++                        std::to_string(node->src[s]->ne[1]) + "," + std::to_string(node->src[s]->ne[2]) + "," +
++                        std::to_string(node->src[s]->ne[3]) + ")";
++            }
++        }
++        return fusion_str + name;
+     }
+     if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
+         const uint64_t m     = node->ne[0];
+-- 
+2.53.0
+

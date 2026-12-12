@@ -1,0 +1,14 @@
+# build outputs and local data
+build*/
+releases/
+mesa/
+measurements/
+texts/
+prova-conv/
+*.bin
+*.log
+*.gguf
+*.o
+*.so
+.DS_Store
+__pycache__/

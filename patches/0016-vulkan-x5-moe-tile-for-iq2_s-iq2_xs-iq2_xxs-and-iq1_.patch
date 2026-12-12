@@ -1,0 +1,339 @@
+From 4787cfbbc106497c56f16ed96ea6244fb5b8176b Mon Sep 17 00:00:00 2001
+From: rrenz80 <lorenzo.mirgaldi@gmail.com>
+Date: Fri, 11 Dec 2026 23:04:33 +0100
+Subject: [PATCH 16/16] vulkan: x5 moe tile for iq2_s, iq2_xs, iq2_xxs and
+ iq1_m experts (written by qwen3.8-flash-next)
+
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          |  38 ++++-
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   2 +-
+ .../ggml-vulkan/vulkan-shaders/x5_moe.comp    | 157 +++++++++++++++++-
+ tests/test-backend-ops.cpp                    |   6 +-
+ 4 files changed, 192 insertions(+), 11 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 4eed09c..78e473d 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -618,6 +618,10 @@ struct vk_iq_grids {
+     // the same two grids as four f16 values each, for the shaders that or the signs into them (x5_moe.comp)
+     uint64_t iq3s_f16[512];
+     uint64_t iq3xxs_f16[256];
++    // the IQ2 grids as eight f16 values per entry (two uint64 each), same sign or-ing (x5_moe.comp)
++    uint64_t iq2xxs_f16[512];
++    uint64_t iq2xs_f16[1024];
++    uint64_t iq2s_f16[2048];
+ };
+ static_assert(offsetof(vk_iq_grids, iq1s_gpu) == 4096);
+ static_assert(offsetof(vk_iq_grids, iq2xxs)   == 12288);
+@@ -627,6 +631,9 @@ static_assert(offsetof(vk_iq_grids, iq3xxs)   == 26624);
+ static_assert(offsetof(vk_iq_grids, iq3s)     == 27648);
+ static_assert(offsetof(vk_iq_grids, iq3s_f16)   == 29696);
+ static_assert(offsetof(vk_iq_grids, iq3xxs_f16) == 33792);
++static_assert(offsetof(vk_iq_grids, iq2xxs_f16) == 35840);
++static_assert(offsetof(vk_iq_grids, iq2xs_f16)  == 39936);
++static_assert(offsetof(vk_iq_grids, iq2s_f16)   == 48128);
+ 
+ static void ggml_vk_init_iq_grids(vk_device & device) {
+     auto grids = std::make_unique<vk_iq_grids>(); // zero-initialized
+@@ -659,6 +666,26 @@ static void ggml_vk_init_iq_grids(vk_device & device) {
+         }
+     }
+ 
++    // the eight values of each IQ2 entry as f16, they are all positive
++    for (int i = 0; i < 256; ++i) {
++        const uint8_t * g = (const uint8_t *) &iq2xxs_grid[i];
++        for (int j = 0; j < 8; ++j) {
++            grids->iq2xxs_f16[2 * i + (j / 4)] |= (uint64_t) ggml_fp32_to_fp16((float) g[j]) << (16 * (j % 4));
++        }
++    }
++    for (int i = 0; i < 512; ++i) {
++        const uint8_t * g = (const uint8_t *) &iq2xs_grid[i];
++        for (int j = 0; j < 8; ++j) {
++            grids->iq2xs_f16[2 * i + (j / 4)] |= (uint64_t) ggml_fp32_to_fp16((float) g[j]) << (16 * (j % 4));
++        }
++    }
++    for (int i = 0; i < 1024; ++i) {
++        const uint8_t * g = (const uint8_t *) &iq2s_grid[i];
++        for (int j = 0; j < 8; ++j) {
++            grids->iq2s_f16[2 * i + (j / 4)] |= (uint64_t) ggml_fp32_to_fp16((float) g[j]) << (16 * (j % 4));
++        }
++    }
++
+     device->iq_grid_buf = ggml_vk_create_buffer_device(device, sizeof(vk_iq_grids));
+     ggml_vk_buffer_write(device->iq_grid_buf, 0, grids.get(), sizeof(vk_iq_grids));
+ }
+@@ -4670,11 +4697,19 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+             }
+ 
+             // prompt processing over many tokens per expert, one subgroup per workgroup, see x5_moe.comp
++            // GGML_VK_DISABLE_X5_MOE_TYPES leaves the IQ2/IQ1_M types on the x5_mm_id tile, as they were
++            static const bool x5_moe_types_off = getenv("GGML_VK_DISABLE_X5_MOE_TYPES") != nullptr;
+ #define X5_MOE_CREATE(TYPE, TSTR) \
+             ggml_vk_create_pipeline(device, device->pipeline_x5_moe[TYPE], "x5_moe_" #TSTR, x5_moe_##TSTR##_cm1_len, x5_moe_##TSTR##_cm1_data, "main", 6, sizeof(vk_x5_mat_mat_id_push_constants), { 64, 32, 1 }, {}, 1, false, true, 64); \
+             ggml_vk_create_pipeline(device, device->pipeline_x5_moe_glu[TYPE], "x5_moe_glu_" #TSTR, x5_moe_glu_##TSTR##_cm1_len, x5_moe_glu_##TSTR##_cm1_data, "main", 6, sizeof(vk_x5_mat_mat_id_push_constants), { 32, 64, 1 }, {}, 1, false, true, 64);
+             X5_MOE_CREATE(GGML_TYPE_IQ3_S, iq3_s)
+             X5_MOE_CREATE(GGML_TYPE_IQ3_XXS, iq3_xxs)
++            if (!x5_moe_types_off) {
++                X5_MOE_CREATE(GGML_TYPE_IQ2_S, iq2_s)
++                X5_MOE_CREATE(GGML_TYPE_IQ2_XS, iq2_xs)
++                X5_MOE_CREATE(GGML_TYPE_IQ2_XXS, iq2_xxs)
++                X5_MOE_CREATE(GGML_TYPE_IQ1_M, iq1_m)
++            }
+ #undef X5_MOE_CREATE
+         }
+     }
+@@ -8020,7 +8055,8 @@ static vk_pipeline ggml_vk_x5_mm_id_pipeline(const ggml_backend_vk_context * cct
+ // x5_moe pipeline for MUL_MAT_ID over many tokens in prompt processing (see x5_moe.comp), or nullptr
+ // to keep the x5_mm_id tile. It only takes nodes the x5_mm_id tile already accepted; it reads the A
+ // rows of an expert packed one after the other, so src0 must be contiguous, and with a fused GLU it
+-// takes the activations as f16 staged by x5_b_f16.comp.
++// takes the activations as f16 staged by x5_b_f16.comp. The IQ2/IQ1_M pipelines are not created when
++// GGML_VK_DISABLE_X5_MOE_TYPES is set, which leaves those types on the x5_mm_id tile as before.
+ static vk_pipeline ggml_vk_x5_moe_pipeline(const ggml_backend_vk_context * ctx, const ggml_tensor * src0,
+                                            const ggml_tensor * src1, const ggml_tensor * glu,
+                                            const vk_pipeline x5_pipeline) {
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 36a14cb..41655f0 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1166,7 +1166,7 @@ void process_shaders() {
+     }
+     string_to_spv("x5_b_f16", "x5_b_f16.comp", {});
+     // experts with many tokens in prompt processing, see ggml_vk_mul_mat_id_q_f16()
+-    for (const std::string& t : { "iq3_s", "iq3_xxs" }) {
++    for (const std::string& t : { "iq3_s", "iq3_xxs", "iq2_s", "iq2_xs", "iq2_xxs", "iq1_m" }) {
+         string_to_spv("x5_moe_" + t, "x5_moe.comp", {{"DATA_A_" + to_uppercase(t), "1"}}, true, true);
+         string_to_spv("x5_moe_glu_" + t, "x5_moe.comp", {{"DATA_A_" + to_uppercase(t), "1"}, {"X5_GLU", "1"}}, true, true);
+     }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/x5_moe.comp b/ggml/src/ggml-vulkan/vulkan-shaders/x5_moe.comp
+index 135bb50..e9090b1 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/x5_moe.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/x5_moe.comp
+@@ -10,6 +10,11 @@
+ // expert. The tiles come from count_experts.comp (RowMap). K advances 32 weights at a time, and the
+ // raw data of the next step is loaded before the products of the current one, so that the memory
+ // latency is paid once.
++//
++// A is read as raw dwords, one row after the other, and decoded here. Every decoder must hand the
++// coopmat the same f16 operands the reference tile (X5_MM_ID in mul_mm.comp) hands it, or the model
++// output changes: see the table of block layouts above decode16 and micro/prova_decode_c20.cpp,
++// which checks all four IQ2/IQ1_M decoders against the expressions of mul_mm_a_funcs.glsl.
+ 
+ #extension GL_EXT_control_flow_attributes : enable
+ #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+@@ -60,6 +65,14 @@ layout(binding = 5, std430) readonly  buffer A2 { uint  data_a2[]; };
+ layout(binding = 5, std430) readonly  buffer W  { float data_w[]; };
+ #endif
+ layout(binding = 12, std430) readonly buffer IQGrid { uvec2 iq_grid[]; };
++#if defined(DATA_A_IQ2_S) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_XXS)
++// the same IQ2 grids as eight f16 values per entry, for the sign or-ing below
++layout(binding = 12, std430) readonly buffer IQGridF16 { uvec4 iq_grid_f16[]; };
++#endif
++#if defined(DATA_A_IQ1_M)
++// the IQ1S grid at the start of the same table (offset 0), two bits per value, two entries per uint
++layout(binding = 12, std430) readonly buffer IQGridIq1s { uint iq_grid_i1[]; };
++#endif
+ 
+ #ifdef X5_GLU
+ const uint BN = 64;   // columns per tile, must match wg_denoms[1]
+@@ -73,12 +86,26 @@ const uint NR = 4;              // coopmats of 16 rows
+ const uint NC = BN / 16;        // coopmats of 16 columns
+ const uint SW = 9;              // uvec2 between two rows in shared memory: 64 B of f16 + 8, no LDS bank conflicts
+ 
+-// positive f16 grids at the end of vk_iq_grids (the C++ side asserts these offsets), 8 bytes per entry
+-#define X5_IQ3S_F16_GRID_OFFSET   29696
+-#define X5_IQ3XXS_F16_GRID_OFFSET 33792
++// positive f16 grids at the end of vk_iq_grids (the C++ side asserts these offsets): the IQ3 grids
++// hold four f16 per entry (8 bytes), the IQ2 grids eight f16 per entry (16 bytes)
++#define X5_IQ3S_F16_GRID_OFFSET     29696
++#define X5_IQ3XXS_F16_GRID_OFFSET   33792
++#define X5_IQ2XXS_F16_GRID_OFFSET   35840
++#define X5_IQ2XS_F16_GRID_OFFSET    39936
++#define X5_IQ2S_F16_GRID_OFFSET     48128
+ 
+-// raw dwords of one block: two blocks start on a dword boundary and take PAIR dwords, the odd one
+-// starts in the middle of dword ODD
++// Block layout of A, in dwords: two blocks start on a dword boundary and take PAIR dwords, the odd
++// one starts in the middle of dword ODD (every IQ2/IQ3 block starts with an f16 scale, so it sits in
++// the upper half of dword ODD). IQ1_M has no scale of its own, so both of its blocks are aligned.
++//
++//   type      bytes/256   inside a block, after the f16 scale
++//   iq3_s        110      qs[64] 4 grid ids, qh[8] 9th bit, signs[32], scales[8]
++//   iq3_xxs       98      qs[96] 8 grid ids + 7 signs each
++//   iq2_s         82      qs[32] 8 weights each, signs[32], qh[8] 2 bits, scales[8] 4 bits
++//   iq2_xs        74      qs[32] u16: 9 grid bits + 7 sign bits, scales[8] 4 bits
++//   iq2_xxs       66      every 32 weights: 4 grid ids, then 4 bytes with the four 7 bit sign
++//                         codes packed one after the other (bits 28-31 of those bytes are the scale)
++//   iq1_m         56      qs[32] 8 weights each, qh[16] 3 grid bits + shift bit, scales u16[4]
+ #if defined(DATA_A_IQ3_S)
+ const uint BLKW = 28;
+ const uint PAIR = 55;
+@@ -89,6 +116,26 @@ const uint BLKW = 25;
+ const uint PAIR = 49;
+ const uint ODD  = 24;
+ const uint GRID0 = X5_IQ3XXS_F16_GRID_OFFSET / 8;
++#elif defined(DATA_A_IQ2_S)
++const uint BLKW = 21;
++const uint PAIR = 41;
++const uint ODD  = 20;
++const uint GRID0 = X5_IQ2S_F16_GRID_OFFSET / 16;
++#elif defined(DATA_A_IQ2_XS)
++const uint BLKW = 19;
++const uint PAIR = 37;
++const uint ODD  = 18;
++const uint GRID0 = X5_IQ2XS_F16_GRID_OFFSET / 16;
++#elif defined(DATA_A_IQ2_XXS)
++const uint BLKW = 17;
++const uint PAIR = 33;
++const uint ODD  = 16;
++const uint GRID0 = X5_IQ2XXS_F16_GRID_OFFSET / 16;
++#elif defined(DATA_A_IQ1_M)
++const uint BLKW = 14;
++const uint PAIR = 28;
++const uint ODD  = 14;
++#define X5_IQ1M_DELTA 0.125f
+ #endif
+ 
+ #define CM_A   coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+@@ -100,18 +147,113 @@ shared uvec2 ash[64 * SW];
+ shared uvec2 bsh[BN * SW];
+ 
+ // dword i of the data that follows the f16 scale of a block
++#if defined(DATA_A_IQ1_M)
++// iq1_m has no scale of its own and both blocks are dword aligned
++uint word(const uint w[BLKW], const uint i, const bool odd) {
++    return w[i];
++}
++#else
+ uint word(const uint w[BLKW], const uint i, const bool odd) {
+     return odd ? w[i + 1] : ((w[i] >> 16) | (w[i + 1] << 16));
+ }
++#endif
++
++// the eight f16 of one IQ2 grid entry, signed by the eight bits of sg and multiplied by db. The
++// scale is an f16 the reference tile rounds the same way, so the product is taken in float and
++// rounded once, which is the same value as the f16 multiply of the reference.
++void scale8(const uint dst, const uvec4 g, const uint sg, const float db) {
++    const u16vec2 s = u16vec2(sg);
++    // bit 4j + i of sg is the sign of weight 4j + i: shifted to the top bit of its f16
++    const uint s0 = pack32(s << u16vec2(15u, 14u));
++    const uint s1 = pack32(s << u16vec2(13u, 12u));
++    const uint s2 = pack32(s << u16vec2(11u, 10u));
++    const uint s3 = pack32(s << u16vec2( 9u,  8u));
++    const uvec2 v0 = uvec2((s0 & 0x80008000u) | g.x, (s1 & 0x80008000u) | g.y);
++    const uvec2 v1 = uvec2((s2 & 0x80008000u) | g.z, (s3 & 0x80008000u) | g.w);
++    ash[dst + 0] = uvec2(packFloat2x16(f16vec2(vec2(unpackFloat2x16(v0.x)) * db)),
++                         packFloat2x16(f16vec2(vec2(unpackFloat2x16(v0.y)) * db)));
++    ash[dst + 1] = uvec2(packFloat2x16(f16vec2(vec2(unpackFloat2x16(v1.x)) * db)),
++                         packFloat2x16(f16vec2(vec2(unpackFloat2x16(v1.y)) * db)));
++}
+ 
+-#ifdef DATA_A_IQ3_XXS
++#if defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_XXS)
+ // ksigns_iq2xs: 7 sign bits, the 8th one being the parity of the other 7
+ uint ksigns(const uint c) {
+     return c | ((bitCount(c) & 1u) << 7);
+ }
+ #endif
+ 
+-// decodes 16 weights, the half step hs (0..15) of a block, into ash[dst .. dst + 3]
++// decodes 16 weights, the half step hs (0..15) of a block, into ash[dst .. dst + 3].
++// Every expression below mirrors the matching branch of load_a_to_shmem (mul_mm_a_funcs.glsl), the
++// tile the reference is taken from, including where a scale is rounded to f16 first.
++#if defined(DATA_A_IQ2_S)
++void decode16(const uint dst, const uint w[BLKW], const uint hs, const bool odd) {
++    const float d = unpackHalf2x16(odd ? w[0] >> 16 : w[0]).x;
++    // qs and signs are one byte every 8 weights, qh and the 4 bit scales one every 16 and 32
++    const uint q2 = word(w, hs >> 1, odd) >> (16 * (hs & 1));
++    const uint sg = word(w, 8 + (hs >> 1), odd) >> (16 * (hs & 1));
++    const uint qh = (word(w, 16 + (hs >> 3), odd) >> (8 * ((hs >> 1) & 3))) >> (4 * (hs & 1));
++    const uint sc = ((word(w, 18 + (hs >> 3), odd) >> (8 * ((hs >> 1) & 3))) >> (4 * (hs & 1))) & 0xf;
++    const float db = float(float16_t(d * 0.25f * (0.5f + float(sc))));
++    [[unroll]] for (uint e = 0; e < 2; e++) {
++        // the 2 extra grid bits of the two weights come one after the other out of qh
++        const uint gi = ((e != 0u ? (q2 >> 8) : q2) & 0xffu) | ((qh << (8 - 2 * e)) & 0x300u);
++        scale8(dst + 2 * e, iq_grid_f16[GRID0 + gi], (sg >> (8 * e)) & 0xffu, db);
++    }
++}
++#elif defined(DATA_A_IQ2_XS)
++void decode16(const uint dst, const uint w[BLKW], const uint hs, const bool odd) {
++    const float d = unpackHalf2x16(odd ? w[0] >> 16 : w[0]).x;
++    // one u16 every 8 weights: 9 grid bits then 7 sign bits, one 4 bit scale every 16
++    const uint q2 = word(w, hs, odd);
++    const uint sc = ((word(w, 16 + (hs >> 3), odd) >> (8 * ((hs >> 1) & 3))) >> (4 * (hs & 1))) & 0xf;
++    const float db = float(float16_t(d * 0.25f * (0.5f + float(sc))));
++    [[unroll]] for (uint e = 0; e < 2; e++) {
++        const uint  cq = (e != 0u) ? (q2 >> 16) : (q2 & 0xffffu);
++        const uint  s7 = (cq >> 9) & 0x7fu;
++        scale8(dst + 2 * e, iq_grid_f16[GRID0 + (cq & 0x1ffu)], ksigns(s7), db);
++    }
++}
++#elif defined(DATA_A_IQ2_XXS)
++void decode16(const uint dst, const uint w[BLKW], const uint hs, const bool odd) {
++    const float d = unpackHalf2x16(odd ? w[0] >> 16 : w[0]).x;
++    // the grid ids of four weights, then their seven sign bits packed one after the other; the
++    // scale is the top 4 bits of the last one (dequantize_row_iq2_xxs: (aux32[1] >> 7*l) & 127)
++    const uint gid = word(w, 2u * (hs >> 1), odd) >> (16 * (hs & 1));
++    const uint sgn = word(w, 2u * (hs >> 1) + 1u, odd);
++    const float db = float(float16_t(d * 0.25f * (0.5f + float(sgn >> 28))));
++    [[unroll]] for (uint e = 0; e < 2; e++) {
++        const uint  s7 = bitfieldExtract(sgn, int(7u * (2u * (hs & 1u) + e)), 7);
++        scale8(dst + 2 * e, iq_grid_f16[GRID0 + ((gid >> (8 * e)) & 0xffu)], ksigns(s7), db);
++    }
++}
++#elif defined(DATA_A_IQ1_M)
++void decode16(const uint dst, const uint w[BLKW], const uint hs, const bool odd) {
++    // the f16 of iq1_m is the top 4 bits of each of the four u16 scales of the block
++    const uint s01 = word(w, 12, odd);
++    const uint s23 = word(w, 13, odd);
++    const float d = unpackHalf2x16(((s01 >> 12) & 0xfu) | ((s01 >> 24) & 0xf0u) |
++                                   ((s23 >>  4) & 0xf00u) | ((s23 >> 16) & 0xf000u)).x;
++    const uint q2 = word(w, hs >> 1, odd) >> (16 * (hs & 1));      // grid id, low 8 bits
++    const uint qh = (word(w, 8 + (hs >> 2), odd) >> (8 * (hs & 3))) & 0xffu;
++    const uint sc = word(w, 12 + (hs >> 3), odd) >> (16 * ((hs >> 2) & 1));
++    const float dl = d * float(2 * bitfieldExtract(sc, 3 * int(hs & 3), 3) + 1);
++    [[unroll]] for (uint e = 0; e < 2; e++) {
++        const uint nib = (e != 0u) ? ((qh >> 4) & 0xfu) : (qh & 0xfu);   // 3 grid bits + the shift bit
++        const uint gi  = ((q2 >> (8 * e)) & 0xffu) | ((nib & 7u) << 8);
++        const uint gw  = iq_grid_i1[gi >> 1] >> (16 * (gi & 1));
++        const float dv = (nib & 8u) != 0 ? -X5_IQ1M_DELTA : X5_IQ1M_DELTA;
++        [[unroll]] for (uint m = 0; m < 2; m++) {
++            // the entry is eight 2 bit values, and they are signed: -2, -1, 0, 1 (bitfieldExtract of
++            // the reference tile extracts them from an int16_t, so the sign is extended)
++            const int b = int(gw >> (8 * m));
++            const vec4 v = dl * (vec4(float(bitfieldExtract(b, 0, 2)), float(bitfieldExtract(b, 2, 2)),
++                                      float(bitfieldExtract(b, 4, 2)), float(bitfieldExtract(b, 6, 2))) + dv);
++            ash[dst + 2 * e + m] = uvec2(packFloat2x16(f16vec2(v.xy)), packFloat2x16(f16vec2(v.zw)));
++        }
++    }
++}
++#else
+ void decode16(const uint dst, const uint w[BLKW], const uint hs, const bool odd) {
+     const uint  q4 = word(w, hs, odd);
+     const float d  = unpackHalf2x16(odd ? w[0] >> 16 : w[0]).x;
+@@ -145,6 +287,7 @@ void decode16(const uint dst, const uint w[BLKW], const uint hs, const bool odd)
+                              packFloat2x16(f16vec2(vec2(unpackFloat2x16(v.y)) * db)));
+     }
+ }
++#endif
+ 
+ void main() {
+     const uint t = gl_LocalInvocationIndex;
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index d5d3cc9..e1f2afd 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -13484,8 +13484,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_x5_moe_glu(GGML_TYPE_IQ3_S, GGML_TYPE_F32,  16, 8, true, 512,   64, 2048, true));
+ 
+     // the x5_moe tile of prompt processing (x5_moe.comp): K a multiple of 512, 32 tokens per tile for
+-    // the down multiply and 64 for the gate/up one, expert tiles partly filled
+-    for (ggml_type type : {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS}) {
++    // the down multiply and 64 for the gate/up one, expert tiles partly filled. All six types the tile
++    // is built for: the IQ2/IQ1_M ones are the ones qwen4exp puts on its expert rows.
++    for (ggml_type type : {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XS,
++                           GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ1_M}) {
+         test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 8, false,  512,  65,  512));
+         test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 8, true,  2048,  33, 2048));
+         test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 8, false, 2048, 100,  512, 0, false, true));

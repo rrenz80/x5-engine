@@ -1,0 +1,154 @@
+From f7dd88c5dedb930bb454a44e233a2f2fcafb9cd5 Mon Sep 17 00:00:00 2001
+From: rrenz80 <lorenzo.mirgaldi@gmail.com>
+Date: Sat, 12 Dec 2026 01:58:30 +0100
+Subject: [PATCH 17/17] vulkan: bf16 depthwise conv kernel (qwen4exp PLE),
+ unlocks fused conv_2d_dw (written by qwen3.8-flash-next)
+
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |  4 +--
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 31 ++++++++++++++++++-
+ .../ggml-vulkan/vulkan-shaders/conv2d_dw.comp |  6 ++--
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |  5 +++
+ tests/test-backend-ops.cpp                    |  4 +++
+ 5 files changed, 45 insertions(+), 5 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index e65c261..2ace61a 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1132,8 +1132,8 @@ struct vk_device_struct {
+     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv_transpose_2d_f16_f32[CONV_SHAPE_COUNT];
+     std::map<vk_conv3d_pipeline_state, vk_pipeline> pipeline_conv3d_f32[CONV_SHAPE_COUNT];
+     std::map<vk_conv3d_pipeline_state, vk_pipeline> pipeline_conv3d_f16_f32[CONV_SHAPE_COUNT];
+-    vk_pipeline pipeline_conv2d_dw_whcn_f32, pipeline_conv2d_dw_whcn_f16_f32;
+-    vk_pipeline pipeline_conv2d_dw_cwhn_f32, pipeline_conv2d_dw_cwhn_f16_f32;
++    vk_pipeline pipeline_conv2d_dw_whcn_f32, pipeline_conv2d_dw_whcn_f16_f32, pipeline_conv2d_dw_whcn_bf16_f32;
++    vk_pipeline pipeline_conv2d_dw_cwhn_f32, pipeline_conv2d_dw_cwhn_f16_f32, pipeline_conv2d_dw_cwhn_bf16_f32;
+ 
+     std::map<vk_fa_pipeline_state, vk_pipeline> pipeline_flash_attn_f32_f16;
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 78e473d..5d69e31 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -2365,6 +2365,17 @@ static constexpr uint32_t X5_HC_GATE_BN   = 128;  // tokens per gate workgroup
+ // count is the one x5-conv-chain.h matches the graph against.
+ static constexpr uint32_t X5_CONV_T = 64;         // tokens per workgroup, multiple of 32
+ 
++// A depthwise conv with a bf16 kernel. The PLE convolution of qwen4exp stores its 4 x 8192 weight as
++// bf16, and the depthwise conv used to answer "not supported" for that kernel type: the probe then put
++// the conv on the CPU, resolve_fused_ops turned fused_conv_2d_dw off for the whole context, and the PLE
++// paid an im2col (134 MB per call) plus a k=4 mul_mat - 28,96 ms per block against the 0,92 ms the conv
++// itself costs on this machine (task 23 bench). GGML_VK_DISABLE_X5_CONV2D_BF16 keeps bf16 unsupported:
++// the probe falls back to the CPU again and the engine is exactly what it was.
++static bool ggml_vk_conv2d_dw_bf16_supported() {
++    static const bool disabled = getenv("GGML_VK_DISABLE_X5_CONV2D_BF16") != nullptr;
++    return !disabled;
++}
++
+ // silu(lo) as f16 in the mix staging: 256 half per token padded to 320, i.e. 160 u32 per token; the
+ // padding of 64 half is what keeps the rows apart in the caches, as in the other x5 shaders
+ static constexpr uint32_t X5_HC_LO_STRIDE = 160;  // u32 per token
+@@ -5264,6 +5275,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     ggml_vk_create_pipeline(device, device->pipeline_conv2d_dw_cwhn_f32, "conv2d_dw_cwhn_f32", conv2d_dw_cwhn_f32_len, conv2d_dw_cwhn_f32_data, "main", 3, sizeof(vk_op_conv2d_dw_push_constants), {512, 1, 1}, {}, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_conv2d_dw_whcn_f16_f32, "conv2d_dw_whcn_f16_f32", conv2d_dw_whcn_f16_f32_len, conv2d_dw_whcn_f16_f32_data, "main", 3, sizeof(vk_op_conv2d_dw_push_constants), {512, 1, 1}, {}, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_conv2d_dw_cwhn_f16_f32, "conv2d_dw_cwhn_f16_f32", conv2d_dw_cwhn_f16_f32_len, conv2d_dw_cwhn_f16_f32_data, "main", 3, sizeof(vk_op_conv2d_dw_push_constants), {512, 1, 1}, {}, 1);
++    // the two layouts with a bf16 kernel, see ggml_vk_conv2d_dw_bf16_supported()
++    if (ggml_vk_conv2d_dw_bf16_supported()) {
++        ggml_vk_create_pipeline(device, device->pipeline_conv2d_dw_whcn_bf16_f32, "conv2d_dw_whcn_bf16_f32", conv2d_dw_whcn_bf16_f32_len, conv2d_dw_whcn_bf16_f32_data, "main", 3, sizeof(vk_op_conv2d_dw_push_constants), {512, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_conv2d_dw_cwhn_bf16_f32, "conv2d_dw_cwhn_bf16_f32", conv2d_dw_cwhn_bf16_f32_len, conv2d_dw_cwhn_bf16_f32_data, "main", 3, sizeof(vk_op_conv2d_dw_push_constants), {512, 1, 1}, {}, 1);
++    }
+ 
+     for (uint32_t use_push = 0; use_push < 2; ++use_push) {
+         for (uint32_t i = 0; i < num_topk_moe_pipelines; ++i) {
+@@ -12318,6 +12334,14 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const
+             } else if (ggml_is_contiguous_channels(src1)) {
+                 return ctx->device->pipeline_conv2d_dw_cwhn_f16_f32;
+             }
++        } else if (src0->type == GGML_TYPE_BF16 && dst->type == GGML_TYPE_F32) {
++            // the kernel type is gated in ggml_backend_vk_device_supports_op, so with
++            // GGML_VK_DISABLE_X5_CONV2D_BF16 these two pointers are never asked for
++            if (ggml_is_contiguous(src1)) {
++                return ctx->device->pipeline_conv2d_dw_whcn_bf16_f32;
++            } else if (ggml_is_contiguous_channels(src1)) {
++                return ctx->device->pipeline_conv2d_dw_cwhn_bf16_f32;
++            }
+         }
+         return nullptr;
+     case GGML_OP_CONV_3D:
+@@ -20036,7 +20060,12 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+         case GGML_OP_TIMESTEP_EMBEDDING:
+             return op->src[0]->type == GGML_TYPE_F32;
+         case GGML_OP_CONV_2D_DW:
+-            return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16)
++            // A bf16 kernel is accepted only for an image one of the two shaders can index (contiguous,
++            // or channel-most-contiguous): a node that no pipeline could run falls back instead of
++            // reaching a null pipeline. The f32/f16 answer is the one llama.cpp always gave.
++            return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 ||
++                    (op->src[0]->type == GGML_TYPE_BF16 && ggml_vk_conv2d_dw_bf16_supported() &&
++                     (ggml_is_contiguous(op->src[1]) || ggml_is_contiguous_channels(op->src[1]))))
+                 && op->src[1]->type == GGML_TYPE_F32;
+         case GGML_OP_POOL_1D:
+             return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/conv2d_dw.comp b/ggml/src/ggml-vulkan/vulkan-shaders/conv2d_dw.comp
+index 70a3014..de8cbbd 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/conv2d_dw.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/conv2d_dw.comp
+@@ -21,6 +21,8 @@ layout (push_constant) uniform parameter
+     int dilation_y;
+ } p;
+ 
++// binding 0 is the kernel: f32, f16 or bf16. The weight read goes through A_TO_FLOAT, which is
++// float(x) for f32/f16 (types.glsl) and bf16_to_fp32(x) when DATA_A_BF16 is set.
+ layout (binding = 0) readonly buffer A {A_TYPE knl_data[];};
+ layout (binding = 1) readonly buffer B {B_TYPE src_data[];};
+ layout (binding = 2) writeonly buffer D {D_TYPE dst_data[];};
+@@ -50,7 +52,7 @@ FLOAT_TYPE conv_2d_dw_whcn(uint idx) {
+                 continue;
+             }
+             FLOAT_TYPE v = FLOAT_TYPE(src_data[src_i + src_y * p.src_w + src_x]);
+-            FLOAT_TYPE k = FLOAT_TYPE(knl_data[knl_i + knl_y * p.knl_w + knl_x]);
++            FLOAT_TYPE k = A_TO_FLOAT(knl_data[knl_i + knl_y * p.knl_w + knl_x]);
+             sum = fma(v, k, sum);
+         }
+     }
+@@ -81,7 +83,7 @@ FLOAT_TYPE conv_2d_dw_cwhn(uint idx) {
+                 continue;
+             }
+             FLOAT_TYPE v = FLOAT_TYPE(src_data[src_i + src_y * src_row + src_x * p.channels + c]);
+-            FLOAT_TYPE k = FLOAT_TYPE(knl_data[        knl_y * knl_row + knl_x * p.channels + c]);
++            FLOAT_TYPE k = A_TO_FLOAT(knl_data[        knl_y * knl_row + knl_x * p.channels + c]);
+             sum = fma(v, k, sum);
+         }
+     }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 41655f0..74bf143 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1320,6 +1320,11 @@ void process_shaders() {
+     string_to_spv("conv2d_dw_cwhn_f32", "conv2d_dw.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"CWHN", "1"}}));
+     string_to_spv("conv2d_dw_whcn_f16_f32", "conv2d_dw.comp", merge_maps(base_dict, {{"A_TYPE", "float16_t"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"WHCN", "1"}}));
+     string_to_spv("conv2d_dw_cwhn_f16_f32", "conv2d_dw.comp", merge_maps(base_dict, {{"A_TYPE", "float16_t"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"CWHN", "1"}}));
++    // bf16 kernel, same macro set as cpy_bf16_f32: the PLE conv of qwen4exp stores its 4x8192 weight
++    // as bf16. The name contains "bf16", so string_to_spv keeps spirv-opt off these two, as it does
++    // for every other bf16 shader.
++    string_to_spv("conv2d_dw_whcn_bf16_f32", "conv2d_dw.comp", merge_maps(base_dict, {{"A_TYPE", "uint16_t"}, {"DATA_A_BF16", "1"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"WHCN", "1"}}));
++    string_to_spv("conv2d_dw_cwhn_bf16_f32", "conv2d_dw.comp", merge_maps(base_dict, {{"A_TYPE", "uint16_t"}, {"DATA_A_BF16", "1"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"CWHN", "1"}}));
+ 
+     string_to_spv("roll_f32", "roll.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
+ 
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index e1f2afd..94855f9 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -13993,6 +13993,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_conv_2d_dw({32, 8, 64, 1}, {3, 3, 1, 64}, GGML_TYPE_F16, 1, 0, 3, false));
+     // one-row images and a 4x1 kernel, the shape of the qwen4exp PLE conv
+     test_cases.emplace_back(new test_conv_2d_dw({41, 1, 64, 2}, {4, 1, 1, 64}, GGML_TYPE_F16, 1, 0, 3, false));
++    // the PLE conv of the model itself: 1033x1x8192 image, 4x1x1x8192 bf16 kernel, dilation 3
++    test_cases.emplace_back(new test_conv_2d_dw({1033, 1, 8192, 1}, {4, 1, 1, 8192}, GGML_TYPE_BF16, 1, 0, 3, false));
++    // same shape, channel-most-contiguous (CWHN) image and kernel
++    test_cases.emplace_back(new test_conv_2d_dw({1033, 1, 8192, 1}, {4, 1, 1, 8192}, GGML_TYPE_BF16, 1, 0, 3, true));
+     // 5x5 s=1 p=2 d=1 (dedicated HTP kernel)
+     test_cases.emplace_back(new test_conv_2d_dw({32, 24, 16, 1}, {5, 5, 1, 16}, GGML_TYPE_F16, 1, 2, 1, false));
+     test_cases.emplace_back(new test_conv_2d_dw({33, 17, 9, 2},  {5, 5, 1, 9},  GGML_TYPE_F16, 1, 2, 1, false));

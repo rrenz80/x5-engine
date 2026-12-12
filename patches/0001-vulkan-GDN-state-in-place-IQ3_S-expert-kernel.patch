@@ -1,0 +1,397 @@
+From 340f202ff5c1f376f1ae09453c0821f437a1aa16 Mon Sep 17 00:00:00 2001
+From: Motore X5 <motore@localhost>
+Date: Thu, 10 Dec 2026 15:49:38 +0100
+Subject: [PATCH 01/12] vulkan: GDN state in place, IQ3_S expert kernel
+
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-common.h     |   2 +-
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |   2 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 111 ++++++++++++++++--
+ .../vulkan-shaders/gated_delta_net.comp       |   6 +-
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   2 +
+ .../vulkan-shaders/x5_moe_iq3s.comp           | 111 ++++++++++++++++++
+ 6 files changed, 222 insertions(+), 12 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/x5_moe_iq3s.comp
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+index fe0fbca..bf332c3 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -136,7 +136,7 @@ void ggml_vk_rwkv_wkv6(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_t
+ void ggml_vk_rwkv_wkv7(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
+ void ggml_vk_gated_linear_attn(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
+ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
+-void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
++void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst, const ggml_tensor * state_dst = nullptr);
+ void ggml_vk_ssm_scan(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
+ void ggml_vk_ssm_conv(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx);
+ void ggml_vk_opt_step_adamw(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 14e8139..0674f3e 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -899,6 +899,8 @@ struct vk_device_struct {
+     vk_pipeline pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+     vk_pipeline pipeline_dequant_mul_mat_vec_f16_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+     vk_pipeline pipeline_dequant_mul_mat_vec_id_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
++    // motore x5: experts in decode, one per K = 512, 1024, 2048
++    vk_pipeline pipeline_x5_moe_iq3_s[3];
+ 
+     vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index c96af26..903d8b1 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -3648,6 +3648,18 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+ #define OCP_DMMV_DATA(NAME, REDUC) NAME ## _data[REDUC]
+ #endif
+ 
++    // motore x5: wave64 kernels for the IQ3_S experts
++    if (device->vendor_id == VK_VENDOR_ID_AMD && is_rdna3_or_4 && device->subgroup_size == 64 && use_subgroups16 && device->subgroup_clustered &&
++        getenv("GGML_VK_DISABLE_X5_MOE") == nullptr) {
++        const char * loops_env = getenv("GGML_VK_X5_MOE_LOOPS");
++        const uint32_t loops = loops_env ? std::max(1, atoi(loops_env)) : 1;
++        for (uint32_t j = 0; j < 3; ++j) {
++            const uint32_t blocks = 2u << j;
++            const uint32_t rows   = 4 * (8 / blocks) * loops;
++            ggml_vk_create_pipeline(device, device->pipeline_x5_moe_iq3_s[j], ("x5_moe_iq3_s_k" + std::to_string(blocks * 256)).c_str(), x5_moe_iq3_s_len, x5_moe_iq3_s_data, "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rows, 1, 1}, {64, 4, 1, loops, blocks}, 1, true, true, 64);
++        }
++    }
++
+     for (uint32_t w = 0; w < DMMV_WG_SIZE_COUNT; ++w) {
+         const uint32_t wg_size_subgroup   = (w == DMMV_WG_SIZE_SUBGROUP) ? subgroup_size : (subgroup_size * 4);
+         const uint32_t wg_size_subgroup16 = (w == DMMV_WG_SIZE_SUBGROUP) ? subgroup_size16 : (subgroup_size16 * 4);
+@@ -4596,7 +4608,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                 for (uint32_t rep = 0; rep < 2; rep++) {
+                     const std::string name = std::string(gdn_names[si][kda]) + (rep ? "_rep" : "");
+                     ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net[si][kda][rep],
+-                        name.c_str(), gdn_len, gdn_data, "main", 11, sizeof(vk_op_gated_delta_net_push_constants),
++                        name.c_str(), gdn_len, gdn_data, "main", 12, sizeof(vk_op_gated_delta_net_push_constants),
+                         wg_denoms, {S_V, kda, gdn_subgroup_size, lanes_per_column, uint32_t(gdn_packed_rows), rep}, 1, true, use_subgroup_ops, gdn_subgroup_size);
+                 }
+             }
+@@ -9244,6 +9256,12 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
+         // Fall back to f16 dequant mul mat
+         dmmv = ggml_vk_get_dequantize_mul_mat_vec_id(ctx, src0->type, src1->type, ne20, ne00);
+         quantize_y = false;
++        if (src0->type == GGML_TYPE_IQ3_S && src1->type == GGML_TYPE_F32 && (ne00 == 512 || ne00 == 1024 || ne00 == 2048)) {
++            vk_pipeline x5 = ctx->device->pipeline_x5_moe_iq3_s[ne00 == 512 ? 0 : ne00 == 1024 ? 1 : 2];
++            if (x5 && ne01 % x5->wg_denoms[0] == 0) {
++                dmmv = x5;
++            }
++        }
+     }
+ 
+     if (quantize_y) {
+@@ -12419,7 +12437,43 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
+         pc, {n_tiles_kv, n_tiles_t, n_streams});
+ }
+ 
+-void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
++// GATED_DELTA_NET followed by the copy of its final state to the recurrent memory: number of nodes after the op up to the
++// copy (only views in between), or 0. The op then writes the state in place and the copy is skipped.
++int ggml_vk_gdn_state_copy(const struct ggml_cgraph * cgraph, int i) {
++    static const bool disabled = getenv("GGML_VK_DISABLE_GDN_INPLACE") != nullptr;
++    const ggml_tensor * gdn = cgraph->nodes[i];
++    if (disabled || gdn->op != GGML_OP_GATED_DELTA_NET || ggml_get_op_params_i32(gdn, 0) != 1) {
++        return 0;
++    }
++    int n = i + 1;
++    while (n < cgraph->n_nodes && n < i + 6 && (cgraph->nodes[n]->op == GGML_OP_VIEW || cgraph->nodes[n]->op == GGML_OP_RESHAPE)) {
++        n++;
++    }
++    if (n >= cgraph->n_nodes || cgraph->nodes[n]->op != GGML_OP_CPY) {
++        return 0;
++    }
++    const ggml_tensor * cpy = cgraph->nodes[n];
++    const ggml_tensor * st  = cpy->src[0];
++    const ggml_tensor * v   = gdn->src[2];
++    const ggml_tensor * s0  = gdn->src[5];
++    const int64_t n_attn  = v->ne[0] * v->ne[1] * v->ne[2] * v->ne[3];
++    const int64_t n_state = v->ne[0] * v->ne[0] * v->ne[1] * v->ne[3];
++    // longer ubatches can take the chunked shaders, which write the state to dst
++    if (v->ne[2] >= 64 || st->op != GGML_OP_VIEW || st->view_src != gdn || st->view_offs != n_attn * sizeof(float) ||
++        ggml_nelements(st) != n_state || !ggml_is_contiguous(st) || (st->flags & GGML_TENSOR_FLAG_OUTPUT) || (gdn->flags & GGML_TENSOR_FLAG_OUTPUT) ||
++        cpy->type != GGML_TYPE_F32 || ggml_nelements(cpy) != n_state || !ggml_is_contiguous(cpy) ||
++        ggml_nelements(s0) != n_state || !ggml_is_contiguous(s0)) {
++        return 0;
++    }
++    for (int k = i + 1; k < n; ++k) {
++        if (cgraph->nodes[k] == st && ggml_node_get_use_count(cgraph, k) != 1) {
++            return 0;
++        }
++    }
++    return n - i;
++}
++
++void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst, const ggml_tensor * state_dst) {
+     const ggml_tensor * src_q     = dst->src[0];
+     const ggml_tensor * src_k     = dst->src[1];
+     const ggml_tensor * src_v     = dst->src[2];
+@@ -12435,7 +12489,8 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx,
+     // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
+     const uint32_t K = (uint32_t)ggml_get_op_params_i32(dst, 0);
+ 
+-    const uint32_t s_off = S_v * H * n_tokens * n_seqs;
++    // state_dst: the copy of the final state is fused, write it there
++    const uint32_t s_off = state_dst ? 0 : S_v * H * n_tokens * n_seqs;
+ 
+     const ggml_tensor * src_g = dst->src[3];
+     const bool replay = dst->src[6] != nullptr;
+@@ -12447,7 +12502,7 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx,
+     // RDNA3: the scan is faster below ~4k tokens
+     const uint32_t cm_min_tokens = rdna3 ? 4096u : 64u;
+     const bool use_cm = (cm || cm_v32 || cm_v128) &&
+-        src_g->ne[0] == 1 && S_v == 128 && dst->src[0]->ne[0] == 128 && K == 1 && n_tokens >= cm_min_tokens && !keep;
++        src_g->ne[0] == 1 && S_v == 128 && dst->src[0]->ne[0] == 128 && K == 1 && n_tokens >= cm_min_tokens && !keep && !state_dst;
+ 
+     const bool use_cm2 = use_cm && ctx->device->coopmat2;
+     const bool have_v64 = cm != nullptr;
+@@ -12561,10 +12616,17 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx,
+             {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf},
+             pc, groups);
+     } else {
+-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+-            {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf,
+-             src_buf[6], src_buf[7], src_buf[8], src_buf[9]},
+-            pc, groups);
++        if (use_cm) {
++            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++                {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf,
++                 src_buf[6], src_buf[7], src_buf[8], src_buf[9]},
++                pc, groups);
++        } else {
++            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++                {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf,
++                 src_buf[6], src_buf[7], src_buf[8], src_buf[9], state_dst ? ggml_vk_tensor_subbuffer(ctx, state_dst) : dst_buf},
++                pc, groups);
++        }
+     }
+     if (use_v128) {
+         ctx->prealloc_x_need_sync = true;
+@@ -15066,7 +15128,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+         break;
+ 
+     case GGML_OP_GATED_DELTA_NET:
+-        ggml_vk_gated_delta_net(ctx, compute_ctx, node);
++        ggml_vk_gated_delta_net(ctx, compute_ctx, node, ctx->num_additional_fused_ops ? cgraph->nodes[node_idx + ctx->num_additional_fused_ops] : nullptr);
+ 
+         break;
+ 
+@@ -16910,6 +16972,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 ctx->fused_hc_post_gate = true;
+                 fusion_string = "HC_POST_SIGMOID_GATE";
+                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
++            } else if (int n_gdn = ggml_vk_gdn_state_copy(cgraph, i); n_gdn > 0) {
++                ctx->num_additional_fused_ops = n_gdn;
++                ctx->fused_ops_write_mask |= 1;
++                fusion_string = "GDN_STATE";
++                // each invocation writes back only the state elements it has read
++                std::fill_n(op_srcs_fused_elementwise, n_gdn + 1, true);
+             } else if (ggml_vk_can_fuse(ctx, cgraph, i, rms_norm_mul_add_mul_pattern)) {
+                 ctx->num_additional_fused_ops = 3;
+                 ctx->fused_rms_norm_mode = RMS_NORM_MUL_ADD_MUL;
+@@ -17366,6 +17434,28 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+             continue;
+         }
+ 
++        // GATED_DELTA_NET and the copy of its final state: keep them adjacent (see ggml_vk_gdn_state_copy)
++        if (graph->nodes[first_unused]->op == GGML_OP_GATED_DELTA_NET) {
++            const int gdn = first_unused;
++            int cpy = gdn + 1;
++            while (cpy < graph->n_nodes && (used[cpy] || is_empty(graph->nodes[cpy]))) {
++                cpy++;
++            }
++            if (cpy < graph->n_nodes && cpy < gdn + 8 && graph->nodes[cpy]->op == GGML_OP_CPY && graph->nodes[cpy]->src[0]->view_src == graph->nodes[gdn]) {
++                for (int k = gdn; k <= cpy; ++k) {
++                    if (!used[k]) {
++                        new_order.push_back(graph->nodes[k]);
++                        used_node_set.insert(graph->nodes[k]);
++                        used[k] = true;
++                    }
++                }
++                while (first_unused < graph->n_nodes && used[first_unused]) {
++                    first_unused++;
++                }
++                continue;
++            }
++        }
++
+         // First, grab the next unused node.
+         current_set.push_back(first_unused);
+ 
+@@ -17383,6 +17473,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+             if (is_empty(graph->nodes[j])) {
+                 continue;
+             }
++            if (graph->nodes[j]->op == GGML_OP_GATED_DELTA_NET) {
++                continue;
++            }
+             // Protect every interior QSA node (not just the start): the mask branch is
+             // independent, so it gets pulled out and breaks keep_pattern otherwise.
+             auto const &in_qsa_pattern = [&](int n) -> bool {
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp b/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
+index 75c32a0..b2506d5 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
+@@ -62,6 +62,8 @@ layout(binding = 7)  readonly buffer PKBuf    { FLOAT_TYPE data_pk[];    };
+ layout(binding = 8)  readonly buffer PVBuf    { FLOAT_TYPE data_pv[];    };
+ layout(binding = 9)  readonly buffer PGBBuf   { FLOAT_TYPE data_pgb[];   };
+ layout(binding = 10) readonly buffer NRepBuf  { int        data_n_rep[]; };
++// final state: the tail of dst, or the recurrent state itself when the copy of the state is fused (s_off = 0 then)
++layout(binding = 11) buffer SOutBuf { FLOAT_TYPE data_sout[]; };
+ 
+ #if !USE_SUBGROUP_ADD && !USE_SUBGROUP_CLUSTERED
+ shared FLOAT_TYPE temp[SUBGROUP_SIZE];
+@@ -178,7 +180,7 @@ void main() {
+ 
+         if (keep != 0) {
+             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+-                data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
++                data_sout[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
+             }
+         }
+     }
+@@ -254,7 +256,7 @@ void main() {
+     // replay with keep: the state output is the state after the replay
+     if (K == 1u && !(REPLAY != 0 && keep != 0)) {
+         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+-            data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
++            data_sout[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
+         }
+     }
+ }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 9919741..837743b 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -811,6 +811,8 @@ void process_shaders() {
+ 
+     std::map<std::string, std::string> base_dict = {{"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}};
+ 
++    string_to_spv("x5_moe_iq3_s", "x5_moe_iq3s.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {"DATA_A_IQ3_S", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
++
+     for (const auto& tname : type_names) {
+         // mul mat vec
+         std::string data_a_key = "DATA_A_" + to_uppercase(tname);
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/x5_moe_iq3s.comp b/ggml/src/ggml-vulkan/vulkan-shaders/x5_moe_iq3s.comp
+new file mode 100644
+index 0000000..e4b5bc1
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/x5_moe_iq3s.comp
+@@ -0,0 +1,111 @@
++#version 450
++// Motore X5: esperti IQ3_S (MUL_MAT_ID con pochi token) per la Radeon 890M, wave64.
++// Rispetto a mul_mat_vec_iq3_s.comp:
++//  - ogni gruppo elabora ROW_LOOPS passate di righe, cosi' la tabella dei 512 valori si copia in memoria condivisa
++//    una volta ogni molte righe invece che ogni 4;
++//  - con righe corte (K = 512, due blocchi) le 64 invocazioni si dividono su piu' gruppi di righe, invece di
++//    restarne ferme 48.
++// Stessa aritmetica dello shader generale.
++#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
++#extension GL_KHR_shader_subgroup_clustered : require
++
++#include "mul_mat_vec_base.glsl"
++
++layout (constant_id = 3) const uint ROW_LOOPS = 4;
++layout (constant_id = 4) const uint BLOCKS_PER_ROW = 8; // K / 256: 2, 4 o 8
++
++layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
++
++const uint TPB = 8; // invocazioni per blocco
++const uint NL  = 32 / TPB;
++const uint LANES = BLOCKS_PER_ROW * TPB;
++const uint ROW_GROUPS = BLOCK_SIZE / LANES;
++
++FLOAT_TYPE row_add(FLOAT_TYPE x) {
++    // la dimensione del gruppo deve essere un letterale: i rami si risolvono alla compilazione
++    if (LANES == 16) {
++        return subgroupClusteredAdd(x, 16);
++    }
++    if (LANES == 32) {
++        return subgroupClusteredAdd(x, 32);
++    }
++    return subgroupAdd(x);
++}
++
++void main() {
++    init_iq_shmem(gl_WorkGroupSize);
++
++    uint a_offset, b_offset, d_offset;
++    get_offsets(a_offset, b_offset, d_offset);
++
++    const uint tid  = gl_SubgroupInvocationID;
++    const uint lane = tid % LANES;
++    const uint rg   = tid / LANES;
++    const uint ib32 = lane % TPB;
++    const uint ix   = lane / TPB;
++
++    const uint b_base = (b_offset + ix * QUANT_K + 32 * ib32) / 4;
++    vec4 b[2 * NL];
++    [[unroll]] for (uint l = 0; l < 2 * NL; ++l) {
++        b[l] = vec4(data_b_v4[b_base + l]);
++    }
++
++    uint first_row = gl_WorkGroupID.x * (NUM_ROWS * ROW_GROUPS * ROW_LOOPS) + rg * NUM_ROWS;
++
++    [[unroll]] for (uint pass = 0; pass < ROW_LOOPS; ++pass) {
++        FLOAT_TYPE temp[NUM_ROWS];
++
++        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
++            const uint ibi = a_offset + (first_row + n) * BLOCKS_PER_ROW + ix;
++            const float d = float(data_a[ibi].d);
++            const uint scale = (data_a[ibi].scales[ib32/2] >> (4 * (ib32 & 1))) & 0xF;
++            const float dscale = d * (1 + 2 * scale);
++            const uint qh = data_a[ibi].qh[ib32];
++            FLOAT_TYPE sum = FLOAT_TYPE(0.0);
++            [[unroll]] for (uint l = 0; l < NL; ++l) {
++                const u8vec2 qs = unpack8(uint32_t(data_a_packed16[ibi].qs[4 * ib32 + l])).xy; // vec4 used due to #12147
++                const uint sign = data_a[ibi].signs[4 * ib32 + l];
++                const vec4 grid0 = vec4(unpack8(iq3s_grid[qs.x | ((qh << (8 - 2*l)) & 0x100)]));
++                const vec4 grid1 = vec4(unpack8(iq3s_grid[qs.y | ((qh << (7 - 2*l)) & 0x100)]));
++                const vec4 b0 = b[2*l + 0];
++                const vec4 b4 = b[2*l + 1];
++
++                sum = fma(FLOAT_TYPE(b0.x), FLOAT_TYPE((sign &   1) != 0 ? -grid0.x : grid0.x),
++                      fma(FLOAT_TYPE(b0.y), FLOAT_TYPE((sign &   2) != 0 ? -grid0.y : grid0.y),
++                      fma(FLOAT_TYPE(b0.z), FLOAT_TYPE((sign &   4) != 0 ? -grid0.z : grid0.z),
++                      fma(FLOAT_TYPE(b0.w), FLOAT_TYPE((sign &   8) != 0 ? -grid0.w : grid0.w),
++                      fma(FLOAT_TYPE(b4.x), FLOAT_TYPE((sign &  16) != 0 ? -grid1.x : grid1.x),
++                      fma(FLOAT_TYPE(b4.y), FLOAT_TYPE((sign &  32) != 0 ? -grid1.y : grid1.y),
++                      fma(FLOAT_TYPE(b4.z), FLOAT_TYPE((sign &  64) != 0 ? -grid1.z : grid1.z),
++                      fma(FLOAT_TYPE(b4.w), FLOAT_TYPE((sign & 128) != 0 ? -grid1.w : grid1.w),
++                      sum))))))));
++            }
++            temp[n] = sum * dscale;
++        }
++
++        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
++            temp[n] = row_add(temp[n]);
++        }
++
++        if (lane == 0) {
++            [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
++                APPLY_WEIGHT_SCALE(temp[n], first_row + n);
++                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
++                    temp[n] += FLOAT_TYPE(data_fuse0[expert_id*p.stride_d + first_row + n]);
++                }
++                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
++                    temp[n] *= FLOAT_TYPE(data_fuse0[gl_WorkGroupID.y]);
++                }
++                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
++                    temp[n] *= FLOAT_TYPE(data_fuse1[gl_WorkGroupID.y]);
++                }
++                if (expert_skip) {
++                    temp[n] = FLOAT_TYPE(0);
++                }
++                data_d[d_offset + first_row + n] = D_TYPE(temp[n]);
++            }
++        }
++
++        first_row += NUM_ROWS * ROW_GROUPS;
++    }
++}
+-- 
+2.53.0
+

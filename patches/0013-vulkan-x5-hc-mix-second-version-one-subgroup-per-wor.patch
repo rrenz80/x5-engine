@@ -1,0 +1,783 @@
+From 757c407e66a2c775996bce34f2f154bc64abd703 Mon Sep 17 00:00:00 2001
+From: Motore X5 <motore@localhost>
+Date: Fri, 11 Dec 2026 10:26:25 +0100
+Subject: [PATCH 13/13] vulkan: x5 hc mix second version, one subgroup per
+ workgroup, silu folded into the down (written by qwen3.8-flash-next)
+
+---
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |  37 +++
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |   4 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 118 +++++++-
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   2 +
+ .../vulkan-shaders/x5_hc_down2.comp           | 273 ++++++++++++++++++
+ .../vulkan-shaders/x5_hc_gate2.comp           | 209 ++++++++++++++
+ tests/test-backend-ops.cpp                    |   5 +-
+ 7 files changed, 643 insertions(+), 5 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_down2.comp
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_gate2.comp
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index d72f9f6..17c316e 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -350,6 +350,43 @@ struct vk_x5_hc_gate_push_constants {
+     float eps;
+ };
+ 
++// the same projection, one subgroup per workgroup: silu'd rows as f16 in the mix staging, the
++// hc_inject rows still f32 (x5_hc_down2.comp)
++struct vk_x5_hc_down2_push_constants {
++    uint32_t n_embd;
++    uint32_t n_tokens;
++    uint32_t n_rows;
++    uint32_t n_k;
++
++    uint32_t nbx0; uint32_t nbx1; uint32_t nbx2;
++    uint32_t nbxg0; uint32_t nbxg1;
++    uint32_t nbm0; uint32_t nbm1;
++    uint32_t nbl0; uint32_t nbl1;
++
++    uint32_t n_silu;   // rows of lo going to the f16 staging
++    uint32_t nlo;      // u32 per token in the f16 staging
++
++    float scale;
++    float eps;
++};
++
++// the same gate reading that staging (x5_hc_gate2.comp)
++struct vk_x5_hc_gate2_push_constants {
++    uint32_t n_embd;
++    uint32_t n_tokens;
++    uint32_t n_k;
++
++    uint32_t nbx0; uint32_t nbx1; uint32_t nbx2;
++    uint32_t nbxg0; uint32_t nbxg1;
++    uint32_t nbm0; uint32_t nbm1;
++    uint32_t nbd0; uint32_t nbd1;
++
++    uint32_t nlo;      // u32 per token in the f16 staging
++
++    float scale;
++    float eps;
++};
++
+ struct vk_op_top_k_mask_push_constants {
+     uint32_t n_kv;
+     uint32_t n_top;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index fde6ddc..e6f0fcd 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1076,6 +1076,10 @@ struct vk_device_struct {
+     vk_pipeline pipeline_x5_hc_post;
+     vk_pipeline pipeline_x5_hc_down;
+     vk_pipeline pipeline_x5_hc_gate;
++    // second version of the two mix projections (x5_hc_down2.comp / x5_hc_gate2.comp): one subgroup
++    // per workgroup, and the gate input reaches the gate already silu'd and in f16
++    vk_pipeline pipeline_x5_hc_down2;
++    vk_pipeline pipeline_x5_hc_gate2;
+     // dense MUL_MAT tile, [src0 type][0 = B staged in f16, 1 = B read as f32]
+     vk_pipeline pipeline_x5_mm[GGML_TYPE_COUNT][2];
+     vk_pipeline pipeline_x5_b_f16;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 3d4dfe5..1ef1c0c 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -2291,6 +2291,18 @@ static void ggml_vk_x5_mm_tile(uint32_t& bm, uint32_t& bn, uint32_t max_shmem) {
+     bn = values[1];
+ }
+ 
++// tile of the second version of the hc mix projections (x5_hc_down2.comp, x5_hc_gate2.comp): one
++// subgroup per workgroup, rows of W_down / positions of W_up per workgroup and tokens per workgroup.
++// They must match the local_size and the tiling of the two shaders.
++static constexpr uint32_t X5_HC_DOWN_ROWS = 64;   // rows of W_down per down workgroup
++static constexpr uint32_t X5_HC_DOWN_BN   = 64;   // tokens per down workgroup
++static constexpr uint32_t X5_HC_GATE_POS  = 16;   // positions of W_up per gate workgroup, per stream
++static constexpr uint32_t X5_HC_GATE_BN   = 128;  // tokens per gate workgroup
++
++// silu(lo) as f16 in the mix staging: 256 half per token padded to 320, i.e. 160 u32 per token; the
++// padding of 64 half is what keeps the rows apart in the caches, as in the other x5 shaders
++static constexpr uint32_t X5_HC_LO_STRIDE = 160;  // u32 per token
++
+ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     VK_LOG_DEBUG("ggml_vk_load_shaders(" << device->name << ")");
+ 
+@@ -4637,6 +4649,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         ggml_vk_create_pipeline(device, device->pipeline_x5_hc_down, "x5_hc_down", x5_hc_down_cm1_len, x5_hc_down_cm1_data, "main", 5, sizeof(vk_x5_hc_down_push_constants), {128, 64, 1}, {}, 1, true, true, 64);
+         ggml_vk_create_pipeline(device, device->pipeline_x5_hc_gate, "x5_hc_gate", x5_hc_gate_cm1_len, x5_hc_gate_cm1_data, "main", 6, sizeof(vk_x5_hc_gate_push_constants), {64, 64, 1}, {}, 1, true, true, 64);
+ 
++        // the same two projections with one subgroup per workgroup and the silu folded into the down;
++        // GGML_VK_DISABLE_X5_HC2 leaves the two pipelines above in place (see ggml_vk_x5_hc_mix)
++        if (getenv("GGML_VK_DISABLE_X5_HC2") == nullptr) {
++            ggml_vk_create_pipeline(device, device->pipeline_x5_hc_down2, "x5_hc_down2", x5_hc_down2_cm1_len, x5_hc_down2_cm1_data, "main", 6, sizeof(vk_x5_hc_down2_push_constants), { X5_HC_DOWN_ROWS, X5_HC_DOWN_BN, 1 }, {}, 1, true, true, 64);
++            ggml_vk_create_pipeline(device, device->pipeline_x5_hc_gate2, "x5_hc_gate2", x5_hc_gate2_cm1_len, x5_hc_gate2_cm1_data, "main", 6, sizeof(vk_x5_hc_gate2_push_constants), { X5_HC_GATE_POS, X5_HC_GATE_BN, 1 }, {}, 1, true, true, 64);
++        }
++
+         // dense MUL_MAT over quantized weights and the f16 staging of its activations,
+         // see ggml_vk_x5_mm(). GGML_VK_DISABLE_X5_MM keeps them out of the device entirely.
+         if (getenv("GGML_VK_DISABLE_X5_MM") == nullptr) {
+@@ -9261,9 +9280,37 @@ static bool ggml_vk_x5_hc_enabled(const ggml_backend_vk_context * ctx) {
+            ctx->device->pipeline_x5_hc_down && ctx->device->pipeline_x5_hc_gate;
+ }
+ 
+-// room for ms[4, n_tokens], the stream mean squares of the x5 hc mix
++// room for ms[4, n_tokens], the stream mean squares of the x5 hc mix. Padded to 256 byte so the f16
++// staging that follows is a legal storage buffer offset on every driver.
++static size_t ggml_vk_x5_hc_ms_size(uint32_t n_tokens) {
++    return GGML_PAD((size_t) 4 * n_tokens * sizeof(float), 256);
++}
++
++// room for silu(lo) as f16, the gate input of the second version (x5_hc_down2.comp writes it and
++// x5_hc_gate2.comp reads it). The token count is rounded up to a whole gate tile: the last tile
++// reads the tokens past the end, it only never stores them.
++static size_t ggml_vk_x5_hc_lo_size(uint32_t n_tokens) {
++    return (size_t) GGML_PAD(n_tokens, X5_HC_GATE_BN) * X5_HC_LO_STRIDE * sizeof(uint32_t);
++}
++
++// the mix staging is prealloc_x5_hc: ms at offset 0, the f16 gate input after it
++static size_t ggml_vk_x5_hc_lo_off(uint32_t n_tokens) {
++    return ggml_vk_x5_hc_ms_size(n_tokens);
++}
++
++// the second version of the two mix projections; GGML_VK_DISABLE_X5_HC2 keeps x5_hc_down/x5_hc_gate
++static bool ggml_vk_x5_hc_v2(const ggml_backend_vk_context * ctx) {
++    static const bool disabled = getenv("GGML_VK_DISABLE_X5_HC2") != nullptr;
++
++    return !disabled && ctx->device->pipeline_x5_hc_down2 && ctx->device->pipeline_x5_hc_gate2;
++}
++
+ static void ggml_vk_x5_hc_ms_alloc(ggml_backend_vk_context * ctx, vk_context& subctx, uint32_t n_tokens) {
+-    const size_t size = (size_t) 4 * n_tokens * sizeof(float);
++    size_t size = ggml_vk_x5_hc_ms_size(n_tokens);
++
++    if (ggml_vk_x5_hc_v2(ctx)) {
++        size += ggml_vk_x5_hc_lo_size(n_tokens);
++    }
+ 
+     if (ctx->prealloc_size_x5_hc < size) {
+         ctx->prealloc_size_x5_hc = size;
+@@ -15426,18 +15473,21 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
+     }
+ }
+ 
+-// the whole hc mix of qwen4exp, with xn and gate kept out of memory (see x5_hc_down.comp/x5_hc_gate.comp)
++// the whole hc mix of qwen4exp, with xn and gate kept out of memory: x5_hc_down2.comp/x5_hc_gate2.comp
++// when they are there, x5_hc_down.comp/x5_hc_gate.comp otherwise
+ static void ggml_vk_x5_hc_mix(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cgraph * cgraph, int node_idx) {
+     const ggml_tensor * rms_n  = cgraph->nodes[node_idx];
+     const ggml_tensor * x      = rms_n->src[0];
+     const ggml_tensor * gamma  = cgraph->nodes[node_idx + 1]->src[1];
+     const ggml_tensor * w_down = cgraph->nodes[node_idx + 4]->src[0];
+     const ggml_tensor * lo_in  = cgraph->nodes[node_idx + 5];
++    const ggml_tensor * lo     = cgraph->nodes[node_idx + 6];
+     const ggml_tensor * w_up   = cgraph->nodes[node_idx + 8]->src[0];
+     const ggml_tensor * mixed  = cgraph->nodes[node_idx + 10];
+ 
+     const uint32_t n_embd   = (uint32_t) x->ne[0];
+     const uint32_t n_tokens = (uint32_t) x->ne[2];
++    const uint32_t n_rows   = (uint32_t) lo_in->ne[0];
+     const float    eps      = ggml_get_op_params_f32(rms_n, 0);
+ 
+     ggml_vk_x5_hc_ms_alloc(ctx, subctx, n_tokens);
+@@ -15464,6 +15514,65 @@ static void ggml_vk_x5_hc_mix(ggml_backend_vk_context * ctx, vk_context& subctx,
+         ggml_vk_sync_buffers(ctx, subctx);
+     }
+ 
++    if (ggml_vk_x5_hc_v2(ctx)) {
++        // The shape is pinned by ggml_vk_can_fuse_x5_hc_mix(): 260 rows of W_down, of which the VIEW
++        // the gate reads has 256 (a whole number of down workgroups) and the 4 left over are the
++        // hc_inject rows the graph reads itself, so they go to lo_in as f32 as the first version did.
++        const vk_subbuffer o_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_x5_hc, ggml_vk_x5_hc_lo_off(n_tokens));
++
++        {
++            vk_pipeline pipeline = ctx->device->pipeline_x5_hc_down2;
++
++            ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++
++            const vk_subbuffer w_buf = ggml_vk_tensor_subbuffer(ctx, w_down, true);
++
++            const vk_x5_hc_down2_push_constants pc = {
++                n_embd, n_tokens,
++                n_rows,
++                (uint32_t) w_down->ne[0],
++                ggml_vk_nb_elem(x, 0), ggml_vk_nb_elem(x, 1), ggml_vk_nb_elem(x, 2),
++                ggml_vk_nb_elem(gamma, 0), ggml_vk_nb_elem(gamma, 1),
++                1, 4,
++                ggml_vk_nb_elem(lo_in, 0), ggml_vk_nb_elem(lo_in, 1),
++                (uint32_t) lo->ne[0],
++                X5_HC_LO_STRIDE,
++                ggml_get_op_params_f32(lo_in, 0),
++                eps,
++            };
++
++            // whole groups of X5_HC_DOWN_ROWS rows; the rows left over ride on the extra tile
++            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { w_buf, x_buf, g_buf, m_buf, o_buf, l_buf }, pc,
++                                      { n_rows / X5_HC_DOWN_ROWS * X5_HC_DOWN_ROWS, n_tokens, 1 });
++            ggml_vk_sync_buffers(ctx, subctx);
++        }
++
++        {
++            vk_pipeline pipeline = ctx->device->pipeline_x5_hc_gate2;
++
++            ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++
++            const vk_subbuffer w_buf = ggml_vk_tensor_subbuffer(ctx, w_up, true);
++            const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, mixed, true);
++
++            const vk_x5_hc_gate2_push_constants pc = {
++                n_embd, n_tokens,
++                (uint32_t) w_up->ne[0],
++                ggml_vk_nb_elem(x, 0), ggml_vk_nb_elem(x, 1), ggml_vk_nb_elem(x, 2),
++                ggml_vk_nb_elem(gamma, 0), ggml_vk_nb_elem(gamma, 1),
++                1, 4,
++                ggml_vk_nb_elem(mixed, 0), ggml_vk_nb_elem(mixed, 1),
++                X5_HC_LO_STRIDE,
++                ggml_get_op_params_f32(mixed, 0),
++                eps,
++            };
++
++            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { w_buf, o_buf, x_buf, g_buf, m_buf, d_buf }, pc,
++                                      { n_embd, n_tokens, 1 });
++        }
++        return;
++    }
++
+     {
+         vk_pipeline pipeline = ctx->device->pipeline_x5_hc_down;
+ 
+@@ -16950,6 +17059,9 @@ static bool ggml_vk_can_fuse_x5_hc_mix(const ggml_backend_vk_context * ctx, cons
+            f32_ok(lo_in) && lo_in->ne[0] == 260 && lo_in->ne[1] == x->ne[2] &&
+            ggml_get_op_params_f32(lo_in, 1) == 0.0f &&
+            view->view_offs == 0 && view->ne[0] == 256 && view->ne[1] == x->ne[2] &&
++           // x5_hc_down2.comp keeps the rows of the VIEW in whole workgroups of X5_HC_DOWN_ROWS and
++           // the rows left over (the hc_inject ones) on one extra coopmat tile
++           view->ne[0] % X5_HC_DOWN_ROWS == 0 && lo_in->ne[0] - view->ne[0] <= 16 &&
+            ggml_get_unary_op(silu) == GGML_UNARY_OP_SILU &&
+            f32_ok(mixed) && mixed->ne[0] == 2048 && mixed->ne[1] == x->ne[2] &&
+            ggml_get_op_params_i32(mixed, 1) != 0;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 4ab4150..8bd9c11 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1155,6 +1155,8 @@ void process_shaders() {
+     string_to_spv("x5_hc_post", "x5_hc_post.comp", {}, true);
+     string_to_spv("x5_hc_down", "x5_hc_down.comp", {}, true, true);
+     string_to_spv("x5_hc_gate", "x5_hc_gate.comp", {}, true, true);
++    string_to_spv("x5_hc_down2", "x5_hc_down2.comp", {}, true, true);
++    string_to_spv("x5_hc_gate2", "x5_hc_gate2.comp", {}, true, true);
+     // dense MUL_MAT tile and the f16 staging of its activations, see ggml_vk_x5_mm()
+     for (const std::string& t : { "q4_k", "q5_k", "q6_k", "q8_0", "iq4_xs", "bf16" }) {
+         string_to_spv("x5_mm_" + t + "_f16", "x5_mm.comp", {{"X5_A_" + to_uppercase(t), "1"}, {"X5_B_F16", "1"}}, true, true);
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_down2.comp b/ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_down2.comp
+new file mode 100644
+index 0000000..9b0fb8c
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_down2.comp
+@@ -0,0 +1,273 @@
++#version 450
++
++// Motore X5: the hc_down projection of the qwen4exp mix, second version (x5_hc_down.comp is the first).
++//
++//   lo[t, r] = scale * sum_k W_down[r, k] * x[k % n_embd, k / n_embd, t] * rinv[t, k / n_embd] * gamma[k % n_embd, k / n_embd]
++//
++// with rinv[t, s] = inversesqrt(ms[t*4 + s] + eps), ms written by x5_hc_norm.comp or x5_hc_post.comp.
++// xn is never stored. W_down is q8_0 [n_k, n_rows]: two blocks of K are exactly 17 u32, and one
++// invocation owns one row of W_down, so it loads it once and decodes it twice from its own registers.
++//
++// The two stores are what makes the gate cheap:
++//   - the rows below n_silu leave here as f16(silu(lo)) in the mix staging (nlo u32 per token), so
++//     x5_hc_gate2.comp copies them straight into shared memory: no silu, no conversion, and half the
++//     bytes of the f32 tensor the gate used to re-read once per position group;
++//   - the rows from n_silu on are the hc_inject view the graph itself reads, so they stay f32 in the
++//     lo tensor, scaled but not silu'd, exactly as x5_hc_down.comp left them.
++//
++// One workgroup is one subgroup (64 invocations): RG rows of W_down by BN tokens. The last row group
++// of W_down has n_rows % RG rows left over (at most 16, 4 for this model) and they ride on an extra
++// coopmat tile of the last workgroup row; rows past n_rows are zero in shared and never stored.
++
++#extension GL_EXT_control_flow_attributes : enable
++#extension GL_EXT_shader_16bit_storage : require
++
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
++
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_memory_scope_semantics : enable
++#extension GL_KHR_cooperative_matrix : require
++
++layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++
++layout(push_constant) uniform parameter
++{
++    uint n_embd;      // 2048, one stream
++    uint n_tokens;
++    uint n_rows;      // rows of W_down, i.e. the columns of lo_in
++    uint n_k;         // 8192, the columns of W_down
++
++    uint nbx0; uint nbx1; uint nbx2;   // x
++    uint nbxg0; uint nbxg1;            // gamma
++    uint nbm0; uint nbm1;              // ms
++    uint nbl0; uint nbl1;              // lo, the f32 tensor: only its hc_inject rows are written
++
++    uint n_silu;      // rows of lo going to the f16 staging, i.e. the VIEW the gate reads
++    uint nlo;         // u32 per token in the f16 staging
++
++    float scale;
++    float eps;
++};
++
++layout(binding = 0, std430) readonly buffer W   { uint  data_w[]; };
++layout(binding = 1, std430) readonly buffer X   { vec4  data_x[]; };
++layout(binding = 2, std430) readonly buffer G   { vec4  data_g[]; };
++layout(binding = 3, std430) readonly buffer MS  { float data_ms[]; };
++layout(binding = 4, std430) writeonly buffer LO { uint  data_lo[]; };
++layout(binding = 5, std430) writeonly buffer D  { float data_d[]; };
++
++#ifndef RR
++#define RR 5      // coopmat tiles of rows: 4, plus one for the rows past the last full group
++#endif
++#ifndef BN
++#define BN 64     // tokens per workgroup
++#endif
++
++const uint RG = 64;          // rows of W_down per workgroup
++const uint NC = BN / 16u;    // coopmat tiles of tokens
++const uint CB = BN / 64u;    // blocks of 64 tokens
++const uint SW = 9;           // u32 per shared row: 32 f16 + 4 of padding, 72 byte per row
++
++#define CM_A   coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
++#define CM_B   coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
++#define CM_ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
++
++shared uvec2 ash[RR * 16 * SW];
++shared uvec2 bsh[BN * SW];
++
++// the q8_0 pair of two int8 weights, scaled in f32 and rounded to f16 like x5_hc_down.comp does
++f16vec2 q8pair(const uint q, const uint sh, const float d) {
++    return f16vec2(float(bitfieldExtract(int(q), int(sh), 8)) * d, float(bitfieldExtract(int(q), int(sh) + 8, 8)) * d);
++}
++
++// one block of 32 weights of row t (h picks the block of the pair), 16 u32 starting at dst
++void dec(const uint dst, const uint w[17], const uint h) {
++    const float d = unpackHalf2x16(h == 0u ? w[0] : w[8] >> 16).x;
++
++    [[unroll]]
++    for (uint j = 0; j < 8u; ++j) {
++        const uint q = h == 0u ? ((w[j] >> 16) | (w[j + 1u] << 16)) : w[9u + j];
++
++        ash[dst + j] = uvec2(packFloat2x16(q8pair(q, 0u, d)), packFloat2x16(q8pair(q, 16u, d)));
++    }
++}
++
++float silu(const float x) {
++    return x / (1.0f + exp(-x));
++}
++
++void main() {
++    const uint t    = gl_LocalInvocationIndex;
++    const uint g    = gl_WorkGroupID.x;
++    const uint row0 = g * RG;
++    const uint tok0 = gl_WorkGroupID.y * BN;
++
++    // the rows left over by the full groups ride on an extra coopmat tile of the last group
++    const bool extra = RR > 4 && g == n_rows / RG - 1u;
++    const uint nr    = extra ? 5u : 4u;
++
++    const uint nblk2 = n_k / 64u;               // pairs of q8_0 blocks in a row of W_down
++    const uint a0    = (row0 + t) * nblk2 * 17u;
++    const uint a1    = (n_silu + t) * nblk2 * 17u;
++
++    float rinv[CB][4];
++    uint  xb[CB];
++    [[unroll]]
++    for (uint c = 0; c < CB; ++c) {
++        const uint tok = min(tok0 + c * 64u + t, n_tokens - 1u);
++
++        xb[c] = tok * (nbx2 / 4u);
++        [[unroll]]
++        for (uint s = 0; s < 4u; ++s) {
++            rinv[c][s] = inversesqrt(data_ms[tok * nbm1 + s * nbm0] + eps);
++        }
++    }
++
++    // the rows of the extra tile that hold no weight must not carry what shared held before
++    if (extra && t >= 4u && t < 16u) {
++        [[unroll]]
++        for (uint j = 0; j < 8u; ++j) {
++            ash[(RG + t) * SW + j] = uvec2(0u);
++        }
++    }
++
++    uint cur[17], nxt[17], curx[17], nxtx[17];
++    vec4 rb[CB * 8];
++
++#define LA(dst, pair) [[unroll]] for (uint j = 0; j < 17; ++j) { dst[j] = data_w[a0 + (pair) * 17u + j]; }
++#define LAX(dst, pair) if (extra && t < 4u) { [[unroll]] for (uint j = 0; j < 17; ++j) { dst[j] = data_w[a1 + (pair) * 17u + j]; } }
++#define LB(k4) [[unroll]] for (uint c = 0; c < CB; ++c) [[unroll]] for (uint j = 0; j < 8; ++j) { rb[c * 8u + j] = data_x[xb[c] + (k4) + j]; }
++
++    CM_ACC acc[RR * NC];
++    [[unroll]]
++    for (uint i = 0; i < RR * NC; ++i) {
++        acc[i] = CM_ACC(0.0f);
++    }
++
++    LA(cur, 0)
++    LAX(curx, 0)
++    LB(0)
++
++    // one turn covers two q8_0 blocks = 64 weights of K, and the K order of the coopmat tiles is the
++    // same as x5_hc_down.comp, so lo_in comes out with the same bits
++    [[dont_unroll]]
++    for (uint pair = 0; pair < nblk2; ++pair) {
++        const uint st = (pair * 64u) / n_embd;
++
++        [[unroll]]
++        for (uint h = 0; h < 2u; ++h) {
++            dec(t * SW, cur, h);
++            if (extra && t < 4u) {
++                dec((RG + t) * SW, curx, h);
++            }
++
++            [[unroll]]
++            for (uint c = 0; c < CB; ++c) {
++                float rv = rinv[c][0];
++                if (st == 1u) {
++                    rv = rinv[c][1];
++                } else if (st == 2u) {
++                    rv = rinv[c][2];
++                } else if (st == 3u) {
++                    rv = rinv[c][3];
++                }
++
++                [[unroll]]
++                for (uint j = 0; j < 8u; ++j) {
++                    const f16vec4 v = f16vec4((rb[c * 8u + j] * rv) * data_g[pair * 16u + h * 8u + j]);
++
++                    bsh[(c * 64u + t) * SW + j] = uvec2(packFloat2x16(v.xy), packFloat2x16(v.zw));
++                }
++            }
++
++            // the tile this iteration reads was written by the other invocations
++            barrier();
++
++            if (h == 0u) {
++                LB(pair * 16u + 8u)
++                if (pair + 1u < nblk2) {
++                    LA(nxt, pair + 1u)
++                    LAX(nxtx, pair + 1u)
++                }
++            } else if (pair + 1u < nblk2) {
++                LB(pair * 16u + 16u)
++            }
++
++            [[unroll]]
++            for (uint i = 0; i < 2u; ++i) {
++                CM_A a[RR];
++                [[unroll]]
++                for (uint r = 0; r < RR; ++r) {
++                    if (r < nr) {
++                        coopMatLoad(a[r], ash, r * 16u * SW + i * 4u, SW, gl_CooperativeMatrixLayoutRowMajor);
++                    }
++                }
++                [[unroll]]
++                for (uint c = 0; c < NC; ++c) {
++                    CM_B b;
++                    coopMatLoad(b, bsh, c * 16u * SW + i * 4u, SW, gl_CooperativeMatrixLayoutColumnMajor);
++
++                    [[unroll]]
++                    for (uint r = 0; r < 4u; ++r) {
++                        acc[r * NC + c] = coopMatMulAdd(a[r], b, acc[r * NC + c]);
++                    }
++#if RR > 4
++                    if (extra) {
++                        acc[4u * NC + c] = coopMatMulAdd(a[4], b, acc[4u * NC + c]);
++                    }
++#endif
++                }
++            }
++
++            barrier();
++        }
++        cur = nxt;
++        curx = nxtx;
++    }
++
++    // every tile goes back through shared: row = row of W_down, column = token
++    const uint col = t >> 2;
++    const uint k4  = t & 3u;
++
++    [[unroll]]
++    for (uint r = 0; r < RR; ++r) {
++        if (r >= nr) {
++            continue;
++        }
++        [[unroll]]
++        for (uint c = 0; c < NC; ++c) {
++            coopMatStore(acc[r * NC + c], ash, 0u, 8u, gl_CooperativeMatrixLayoutColumnMajor);
++            barrier();
++
++            const uint tok = tok0 + c * 16u + col;
++            const uint row = row0 + r * 16u + 4u * k4;
++
++            const vec2 va = uintBitsToFloat(ash[col * 8u + 2u * k4]);
++            const vec2 vb = uintBitsToFloat(ash[col * 8u + 2u * k4 + 1u]);
++
++            if (row + 3u < n_silu) {
++                // the whole group of 4 rows goes to the f16 staging of the gate
++                if (tok < n_tokens) {
++                    const vec4 v = scale * vec4(va, vb);
++
++                    data_lo[tok * nlo + (row >> 1u)]      = packFloat2x16(f16vec2(silu(v.x), silu(v.y)));
++                    data_lo[tok * nlo + (row >> 1u) + 1u] = packFloat2x16(f16vec2(silu(v.z), silu(v.w)));
++                }
++            } else if (row < n_rows) {
++                // the hc_inject rows: what the graph itself reads, still f32 and not silu'd
++                const vec4 v = scale * vec4(va, vb);
++
++                [[unroll]]
++                for (uint j = 0; j < 4u; ++j) {
++                    if (tok < n_tokens && row + j < n_rows) {
++                        data_d[tok * nbl1 + (row + j) * nbl0] = v[j];
++                    }
++                }
++            }
++            barrier();
++        }
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_gate2.comp b/ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_gate2.comp
+new file mode 100644
+index 0000000..5739abf
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_gate2.comp
+@@ -0,0 +1,209 @@
++#version 450
++
++// Motore X5: the hc_up gate of the qwen4exp mix, second version (x5_hc_gate.comp is the first), plus
++// the sigmoid and the mean over the streams:
++//
++//   gate[i0, s, t] = sum_k W_up[s*2048 + i0, k] * silu(lo[t, k])
++//   mixed[t, i0]   = scale * sum_s ((x[i0, s, t] * rinv[t, s]) * gamma[i0, s]) * sigmoid(gate[i0, s, t])
++//
++// with rinv[t, s] = inversesqrt(ms[t*4 + s] + eps). gate is never stored. W_up is q8_0 [256, 8192],
++// its rows are (stream, position) and 4 pairs of q8_0 blocks cover its columns: one invocation owns
++// one of the 64 rows and decodes it twice from its own registers.
++//
++// silu(lo) arrives already rounded to f16 from x5_hc_down2.comp, nlo u32 per token, so the B operand
++// is a plain copy: no silu and no f32->f16 conversion in the inner loop, and half the bytes read.
++// Those bytes are read once per position group, which is what this shader spends its time on.
++//
++// One workgroup is one subgroup (64 invocations): 16 positions of each of the 4 streams (64 rows of
++// W_up) by BN tokens.
++
++#extension GL_EXT_control_flow_attributes : enable
++#extension GL_EXT_shader_16bit_storage : require
++
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
++
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_memory_scope_semantics : enable
++#extension GL_KHR_cooperative_matrix : require
++
++layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++
++layout(push_constant) uniform parameter
++{
++    uint n_embd;      // 2048 positions
++    uint n_tokens;
++    uint n_k;         // 256, the columns of W_up = the rows of lo
++
++    uint nbx0; uint nbx1; uint nbx2;   // x
++    uint nbxg0; uint nbxg1;            // gamma
++    uint nbm0; uint nbm1;              // ms
++    uint nbd0; uint nbd1;              // mixed
++
++    uint nlo;         // u32 per token in the f16 staging written by x5_hc_down2.comp
++
++    float scale;
++    float eps;
++};
++
++layout(binding = 0, std430) readonly buffer W   { uint  data_w[]; };
++layout(binding = 1, std430) readonly buffer LO  { uint  data_lo[]; };
++layout(binding = 2, std430) readonly buffer X   { vec4  data_x[]; };
++layout(binding = 3, std430) readonly buffer G   { vec4  data_g[]; };
++layout(binding = 4, std430) readonly buffer MS  { vec4  data_ms[]; };
++layout(binding = 5, std430) writeonly buffer D  { vec4  data_d[]; };
++
++#ifndef BN
++#define BN 128    // tokens per workgroup
++#endif
++
++const uint NP = 16;          // positions per workgroup, per stream
++const uint NC = BN / 16u;    // coopmat tiles of tokens
++const uint CB = BN / 64u;    // blocks of 64 tokens
++const uint SW = 9;           // u32 per shared row: 32 f16 + 4 of padding, 72 byte per row
++const uint hc = 4;           // streams
++
++#define CM_A   coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
++#define CM_B   coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
++#define CM_ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
++
++shared uvec2 ash[hc * NP * SW];
++shared uvec2 bsh[BN * SW];
++
++// the q8_0 pair of two int8 weights, scaled in f32 and rounded to f16 like x5_hc_gate.comp does
++f16vec2 q8pair(const uint q, const uint sh, const float d) {
++    return f16vec2(float(bitfieldExtract(int(q), int(sh), 8)) * d, float(bitfieldExtract(int(q), int(sh) + 8, 8)) * d);
++}
++
++// one block of 32 weights of the row this invocation owns (h picks the block of the pair)
++void dec(const uint dst, const uint w[17], const uint h) {
++    const float d = unpackHalf2x16(h == 0u ? w[0] : w[8] >> 16).x;
++
++    [[unroll]]
++    for (uint j = 0; j < 8u; ++j) {
++        const uint q = h == 0u ? ((w[j] >> 16) | (w[j + 1u] << 16)) : w[9u + j];
++
++        ash[dst + j] = uvec2(packFloat2x16(q8pair(q, 0u, d)), packFloat2x16(q8pair(q, 16u, d)));
++    }
++}
++
++void main() {
++    const uint t     = gl_LocalInvocationIndex;
++    const uint pos0  = gl_WorkGroupID.x * NP;
++    const uint tok0  = gl_WorkGroupID.y * BN;
++    const uint npair = n_k / 64u;
++
++    // this invocation owns the row (stream t/16, position t%16) of W_up
++    const uint a0 = ((t >> 4) * n_embd + pos0 + (t & 15u)) * npair * 17u;
++
++    uint cur[17], nxt[17];
++#define LA(dst, pair) [[unroll]] for (uint j = 0; j < 17; ++j) { dst[j] = data_w[a0 + (pair) * 17u + j]; }
++
++    uint rb[CB * 16];
++#define LB(k32) [[unroll]] for (uint c = 0; c < CB; ++c) [[unroll]] for (uint j = 0; j < 16; ++j) { \
++        rb[c * 16u + j] = data_lo[min(tok0 + c * 64u + t, n_tokens - 1u) * nlo + (k32) * 16u + j]; }
++
++    CM_ACC acc[hc * NC];
++    [[unroll]]
++    for (uint i = 0; i < hc * NC; ++i) {
++        acc[i] = CM_ACC(0.0f);
++    }
++
++    LA(cur, 0)
++    LB(0)
++
++    // same K order as x5_hc_gate.comp, so the gate keeps the same bits
++    [[dont_unroll]]
++    for (uint pair = 0; pair < npair; ++pair) {
++        [[unroll]]
++        for (uint h = 0; h < 2u; ++h) {
++            dec(t * SW, cur, h);
++
++            [[unroll]]
++            for (uint c = 0; c < CB; ++c) {
++                [[unroll]]
++                for (uint j = 0; j < 8u; ++j) {
++                    bsh[(c * 64u + t) * SW + j] = uvec2(rb[c * 16u + 2u * j], rb[c * 16u + 2u * j + 1u]);
++                }
++            }
++
++            // the tile this iteration reads was written by the other invocations
++            barrier();
++
++            if (h == 0u) {
++                LB(pair * 2u + 1u)
++                if (pair + 1u < npair) {
++                    LA(nxt, pair + 1u)
++                }
++            } else if (pair + 1u < npair) {
++                LB(pair * 2u + 2u)
++            }
++
++            [[unroll]]
++            for (uint i = 0; i < 2u; ++i) {
++                CM_A a[hc];
++                [[unroll]]
++                for (uint s = 0; s < hc; ++s) {
++                    coopMatLoad(a[s], ash, s * NP * SW + i * 4u, SW, gl_CooperativeMatrixLayoutRowMajor);
++                }
++                [[unroll]]
++                for (uint c = 0; c < NC; ++c) {
++                    CM_B b;
++                    coopMatLoad(b, bsh, c * 16u * SW + i * 4u, SW, gl_CooperativeMatrixLayoutColumnMajor);
++
++                    [[unroll]]
++                    for (uint s = 0; s < hc; ++s) {
++                        acc[s * NC + c] = coopMatMulAdd(a[s], b, acc[s * NC + c]);
++                    }
++                }
++            }
++
++            barrier();
++        }
++        cur = nxt;
++    }
++
++    // the gate of each stream folds into the normalized stream and collapses the streams
++    const uint pb = (pos0 >> 2) + (t & 3u);
++    const uint col = t >> 2;
++
++    vec4 gm[hc];
++    [[unroll]]
++    for (uint s = 0; s < hc; ++s) {
++        gm[s] = data_g[s * (nbxg1 / 4u) + pb];
++    }
++
++    [[unroll]]
++    for (uint c = 0; c < NC; ++c) {
++        const uint lt = min(tok0 + c * 16u + col, n_tokens - 1u);
++        const vec4 rinv = inversesqrt(data_ms[lt] + eps);
++
++        vec4 xv[hc];
++        [[unroll]]
++        for (uint s = 0; s < hc; ++s) {
++            xv[s] = data_x[lt * (nbx2 / 4u) + s * (nbx1 / 4u) + pb];
++        }
++
++        vec4 sum = vec4(0.0f);
++
++        [[unroll]]
++        for (uint s = 0; s < hc; ++s) {
++            coopMatStore(acc[s * NC + c], ash, s * 128u, 8u, gl_CooperativeMatrixLayoutColumnMajor);
++            barrier();
++
++            // the four positions of this invocation are the rows 4*(t&3) .. +3 of the tile
++            const uint i = s * 128u + col * 8u + 2u * (t & 3u);
++            const vec4 gate = vec4(uintBitsToFloat(ash[i]), uintBitsToFloat(ash[i + 1u]));
++
++            sum += ((xv[s] * rinv[s]) * gm[s]) * (1.0f / (1.0f + exp(-gate)));
++
++            barrier();
++        }
++
++        if (tok0 + c * 16u + col < n_tokens) {
++            data_d[lt * (nbd1 / 4u) + pb] = scale * sum;
++        }
++    }
++}
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index d39f079..6a4c4c9 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -13343,8 +13343,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+ 
+-    // the hc mix of qwen4exp at its real shape, with a partial last token tile
+-    for (int64_t n_tokens : {33, 64, 100, 1024}) {
++    // the hc mix of qwen4exp at its real shape, with a partial last token tile (x5_hc_gate2.comp
++    // takes 128 tokens per workgroup, so 129 and 191 check its second tile)
++    for (int64_t n_tokens : {33, 64, 100, 129, 191, 1024}) {
+         test_cases.emplace_back(new test_x5_hc_mix(n_tokens));
+     }
+ 
+-- 
+2.53.0
+

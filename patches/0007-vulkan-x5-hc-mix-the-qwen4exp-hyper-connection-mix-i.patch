@@ -1,0 +1,1284 @@
+From 3d21ac02897e237e217444049ca21a60c6621272 Mon Sep 17 00:00:00 2001
+From: Motore X5 <motore@localhost>
+Date: Thu, 10 Dec 2026 23:41:58 +0100
+Subject: [PATCH 07/12] vulkan: x5 hc mix, the qwen4exp hyper-connection mix in
+ three dispatches (written by qwen3.8-flash-next)
+
+---
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |  59 ++++
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |  32 ++-
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 272 +++++++++++++++++-
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   5 +
+ .../vulkan-shaders/x5_hc_down.comp            | 212 ++++++++++++++
+ .../vulkan-shaders/x5_hc_gate.comp            | 222 ++++++++++++++
+ .../vulkan-shaders/x5_hc_norm.comp            |  71 +++++
+ .../vulkan-shaders/x5_hc_post.comp            |  93 ++++++
+ tests/test-backend-ops.cpp                    |  78 +++++
+ 9 files changed, 1038 insertions(+), 6 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_down.comp
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_gate.comp
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_norm.comp
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_post.comp
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index c1bfb21..2ddea33 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -276,6 +276,65 @@ struct vk_op_dsv4_hc_post_push_constants {
+     float    gate_scale_out;
+ };
+ 
++// the mean square of every hc stream of every token, the rinv input of the x5 hc mix
++struct vk_x5_hc_norm_push_constants {
++    uint32_t n_embd;
++    uint32_t n_tokens;
++
++    uint32_t nbx0; uint32_t nbx1; uint32_t nbx2;
++    uint32_t nbm0; uint32_t nbm1;
++
++    float eps;
++};
++
++// DSV4_HC_POST with identity comb, plus the same mean squares
++struct vk_x5_hc_post_push_constants {
++    uint32_t n_embd;
++    uint32_t n_tokens;
++
++    uint32_t nbx0; uint32_t nbx1;
++    uint32_t nbr0; uint32_t nbr1; uint32_t nbr2;
++    uint32_t nbp0; uint32_t nbp1;
++    uint32_t nbd0; uint32_t nbd1; uint32_t nbd2;
++    uint32_t nbm0; uint32_t nbm1;
++
++    uint32_t gate;
++    float    gate_scale_in;
++    float    gate_scale_out;
++};
++
++// the hc_down projection with the group RMSNorm folded into the B operand
++struct vk_x5_hc_down_push_constants {
++    uint32_t n_embd;
++    uint32_t n_tokens;
++    uint32_t n_rows;
++    uint32_t n_k;
++
++    uint32_t nbx0; uint32_t nbx1; uint32_t nbx2;
++    uint32_t nbxg0; uint32_t nbxg1;
++    uint32_t nbm0; uint32_t nbm1;
++    uint32_t nbl0; uint32_t nbl1;
++
++    float scale;
++    float eps;
++};
++
++// the hc_up gate, its sigmoid and the mean over the streams
++struct vk_x5_hc_gate_push_constants {
++    uint32_t n_embd;
++    uint32_t n_tokens;
++    uint32_t n_k;
++
++    uint32_t nbx0; uint32_t nbx1; uint32_t nbx2;
++    uint32_t nbxg0; uint32_t nbxg1;
++    uint32_t nbm0; uint32_t nbm1;
++    uint32_t nbl0; uint32_t nbl1;
++    uint32_t nbd0; uint32_t nbd1;
++
++    float scale;
++    float eps;
++};
++
+ struct vk_op_top_k_mask_push_constants {
+     uint32_t n_kv;
+     uint32_t n_top;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 3f9fe2c..09ac1f1 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -629,6 +629,26 @@ static constexpr std::initializer_list<std::array<int, 3>> hc_post_sigmoid_gate_
+     { 2, 2, 1 }, // hc_post->src[2] == scale (post)
+ };
+ 
++// the hc mix of qwen4exp: xn, the down projection, the up gate and the gated stream mean (see x5_hc_*.comp)
++static constexpr std::initializer_list<ggml_op> x5_hc_mix_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL,     GGML_OP_RESHAPE,
++                                                                    GGML_OP_RESHAPE,  GGML_OP_MUL_MAT, GGML_OP_SCALE,
++                                                                    GGML_OP_VIEW,     GGML_OP_UNARY,   GGML_OP_MUL_MAT,
++                                                                    GGML_OP_RESHAPE,  GGML_OP_DSV4_HC_PRE };
++
++static constexpr std::initializer_list<std::array<int, 3>> x5_hc_mix_edges {
++    {  1, 0,  0 },  // mul->src[0]      == rms_norm
++    {  2, 0,  1 },  // reshape->src[0]  == mul (xn)
++    {  3, 0,  2 },  // reshape->src[0]  == reshape (xn 3d)
++    {  4, 1,  2 },  // mul_mat->src[1]  == reshape (xn 2d)
++    {  5, 0,  4 },  // scale->src[0]    == mul_mat (lo_in)
++    {  6, 0,  5 },  // view->src[0]     == scale
++    {  7, 0,  6 },  // silu->src[0]     == view
++    {  8, 1,  7 },  // mul_mat->src[1]  == silu
++    {  9, 0,  8 },  // reshape->src[0]  == mul_mat (gate)
++    { 10, 0,  3 },  // hc_pre->src[0]   == reshape (xn 3d)
++    { 10, 1,  9 },  // hc_pre->src[1]   == reshape (gate)
++};
++
+ static constexpr std::initializer_list<std::array<int, 3>> topk_moe_early_softmax_norm_edges {
+     { 1, 0, 0 }, // reshape->src[0]  == softmax
+     { 2, 0, 0 }, // argsort->src[0]  == softmax
+@@ -1047,6 +1067,10 @@ struct vk_device_struct {
+     vk_pipeline pipeline_top_k_rows[3][3]; // [i32 lists, f16 masks, f32 masks][rows per list: 1, up to 8, up to 32]
+     vk_pipeline pipeline_x5_fa_rows;
+     vk_pipeline pipeline_x5_mm_id[GGML_TYPE_COUNT];
++    vk_pipeline pipeline_x5_hc_norm;
++    vk_pipeline pipeline_x5_hc_post;
++    vk_pipeline pipeline_x5_hc_down;
++    vk_pipeline pipeline_x5_hc_gate;
+     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
+     vk_pipeline pipeline_im2col_f32, pipeline_im2col_f32_f16;
+     vk_pipeline pipeline_im2col_3d_f32, pipeline_im2col_3d_f32_f16;
+@@ -1374,8 +1398,8 @@ struct ggml_backend_vk_context {
+ 
+     size_t semaphore_idx, event_idx;
+     ggml_vk_garbage_collector gc;
+-    size_t prealloc_size_x, prealloc_size_y, prealloc_size_split_k, prealloc_size_add_rms_partials, prealloc_size_add_rms_partials_offset;
+-    vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging;
++    size_t prealloc_size_x, prealloc_size_y, prealloc_size_split_k, prealloc_size_add_rms_partials, prealloc_size_add_rms_partials_offset, prealloc_size_x5_hc;
++    vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging, prealloc_x5_hc;
+     vk::Fence fence, almost_ready_fence;
+     bool submit_pending {};
+     bool almost_ready_fence_pending {};
+@@ -1431,6 +1455,10 @@ struct ggml_backend_vk_context {
+     // QSA indexer gather+add+top_k fused into one radix-select
+     bool fused_topk_qsa {};
+     bool fused_hc_post_gate {};
++    // the whole qwen4exp hc mix runs in the x5_hc_* shaders
++    bool fused_x5_hc_mix {};
++    // last tensor whose hc stream mean squares were written to prealloc_x5_hc
++    const ggml_tensor * x5_hc_ms_tensor {};
+     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
+ 
+     // for GGML_VK_PERF_LOGGER
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index b9a809a..b091ac4 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4545,6 +4545,16 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+ #undef X5_MM_ID_CREATE
+         }
+     }
++
++    // hc mix of qwen4exp, see x5_hc_down.comp and x5_hc_gate.comp
++    if (device->coopmat1_fa_support && device->coopmat_support_16x16x16_f32acc && device->fp16 && device->subgroup_size == 64 &&
++        device->uma && device->architecture == vk_device_architecture::AMD_RDNA3 &&
++        device->properties.limits.maxComputeSharedMemorySize >= 32768 && device->properties.limits.maxComputeWorkGroupInvocations >= 256) {
++        ggml_vk_create_pipeline(device, device->pipeline_x5_hc_norm, "x5_hc_norm", x5_hc_norm_len, x5_hc_norm_data, "main", 2, sizeof(vk_x5_hc_norm_push_constants), {1, 1, 1}, {}, 1, true, true, 64);
++        ggml_vk_create_pipeline(device, device->pipeline_x5_hc_post, "x5_hc_post", x5_hc_post_len, x5_hc_post_data, "main", 5, sizeof(vk_x5_hc_post_push_constants), {1, 1, 1}, {}, 1, true, true, 64);
++        ggml_vk_create_pipeline(device, device->pipeline_x5_hc_down, "x5_hc_down", x5_hc_down_cm1_len, x5_hc_down_cm1_data, "main", 5, sizeof(vk_x5_hc_down_push_constants), {128, 64, 1}, {}, 1, true, true, 64);
++        ggml_vk_create_pipeline(device, device->pipeline_x5_hc_gate, "x5_hc_gate", x5_hc_gate_cm1_len, x5_hc_gate_cm1_data, "main", 6, sizeof(vk_x5_hc_gate_push_constants), {64, 64, 1}, {}, 1, true, true, 64);
++    }
+ #endif
+ 
+     {
+@@ -6744,6 +6754,7 @@ void ggml_vk_init(ggml_backend_vk_context * ctx, size_t idx) {
+     ctx->prealloc_size_split_k = 0;
+     // Fixed size of 1KB, for deterministic behavior
+     ctx->prealloc_size_add_rms_partials = 1024;
++    ctx->prealloc_size_x5_hc = 0;
+ 
+     ctx->fence = ctx->device->device.createFence({});
+     ctx->almost_ready_fence = ctx->device->device.createFence({});
+@@ -8844,9 +8855,95 @@ void ggml_vk_dsv4_hc_pre(ggml_backend_vk_context * ctx, vk_context& subctx, cons
+     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, w_buf, d_buf }, pc, { n_embd, n_tokens, 1 });
+ }
+ 
++// the x5 hc mix runs only with all four x5_hc_* shaders, and GGML_VK_DISABLE_X5_HC turns it off
++static bool ggml_vk_x5_hc_enabled(const ggml_backend_vk_context * ctx) {
++    static const bool disabled = getenv("GGML_VK_DISABLE_X5_HC") != nullptr;
++
++    return !disabled && ctx->device->pipeline_x5_hc_norm && ctx->device->pipeline_x5_hc_post &&
++           ctx->device->pipeline_x5_hc_down && ctx->device->pipeline_x5_hc_gate;
++}
++
++// room for ms[4, n_tokens], the stream mean squares of the x5 hc mix
++static void ggml_vk_x5_hc_ms_alloc(ggml_backend_vk_context * ctx, vk_context& subctx, uint32_t n_tokens) {
++    const size_t size = (size_t) 4 * n_tokens * sizeof(float);
++
++    if (ctx->prealloc_size_x5_hc < size) {
++        ctx->prealloc_size_x5_hc = size;
++        // the ms of the previous tensor is gone with the buffer
++        ctx->x5_hc_ms_tensor = nullptr;
++        ggml_vk_preallocate_buffers(ctx, subctx);
++    }
++}
++
++// ms is up to date when x came out of an x5_hc_post of this graph
++static bool ggml_vk_x5_hc_ms_valid(const ggml_backend_vk_context * ctx, const ggml_tensor * x) {
++    const ggml_tensor * ms_src = ctx->x5_hc_ms_tensor;
++    if (ms_src == nullptr) {
++        return false;
++    }
++    const ggml_tensor * base = x;
++    while (base->view_src) {
++        base = base->view_src;
++    }
++    return base == ms_src && x->view_offs == 0 && ggml_nelements(x) == ggml_nelements(ms_src);
++}
++
++// DSV4_HC_POST with identity comb, which also writes the ms of the next mix (see x5_hc_post.comp)
++static void ggml_vk_x5_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * x, const ggml_tensor * residual, const ggml_tensor * p, ggml_tensor * dst, uint32_t gate, float gate_scale_in, float gate_scale_out) {
++    vk_pipeline pipeline = ctx->device->pipeline_x5_hc_post;
++
++    const uint32_t n_embd   = (uint32_t) dst->ne[0];
++    const uint32_t n_tokens = (uint32_t) dst->ne[2];
++
++    ggml_vk_x5_hc_ms_alloc(ctx, subctx, n_tokens);
++
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++
++    const vk_subbuffer x_buf = ggml_vk_tensor_subbuffer(ctx, x,        true);
++    const vk_subbuffer r_buf = ggml_vk_tensor_subbuffer(ctx, residual, true);
++    const vk_subbuffer p_buf = ggml_vk_tensor_subbuffer(ctx, p,        true);
++    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst,      true);
++    const vk_subbuffer m_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_x5_hc, 0);
++
++    const vk_x5_hc_post_push_constants pc = {
++        n_embd, n_tokens,
++        ggml_vk_nb_elem(x, 0), ggml_vk_nb_elem(x, 1),
++        ggml_vk_nb_elem(residual, 0), ggml_vk_nb_elem(residual, 1), ggml_vk_nb_elem(residual, 2),
++        ggml_vk_nb_elem(p, 0), ggml_vk_nb_elem(p, 1),
++        ggml_vk_nb_elem(dst, 0), ggml_vk_nb_elem(dst, 1), ggml_vk_nb_elem(dst, 2),
++        1, 4,
++        gate,
++        gate_scale_in,
++        gate_scale_out,
++    };
++
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, r_buf, p_buf, d_buf, m_buf }, pc, { n_tokens, 1, 1 });
++}
++
+ void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * x, const ggml_tensor * residual, const ggml_tensor * post, const ggml_tensor * comb, ggml_tensor * dst, const ggml_tensor * gate_scale_in) {
+     VK_LOG_DEBUG("ggml_vk_dsv4_hc_post(" << x << ", " << residual << ", " << post << ", " << comb << ", " << dst << ")");
+ 
++    // with a fused gate, post is scale(sigmoid(scale(p_src))) and the shader applies it to p_src; if gate_scale_in is the sigmoid, the input scale is 1
++    const ggml_tensor * p_src = gate_scale_in ? gate_scale_in->src[0] : post;
++    const float scale_in = gate_scale_in && gate_scale_in->op == GGML_OP_SCALE ? ggml_get_op_params_f32(gate_scale_in, 0) : 1.0f;
++
++    auto f32_ok = [&](const ggml_tensor * t) {
++        return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && get_misalign_bytes(ctx, t) == 0;
++    };
++
++    if (comb == nullptr && ggml_vk_x5_hc_enabled(ctx) &&
++        dst->ne[0] == 2048 && dst->ne[1] == 4 && dst->ne[3] == 1 && dst->ne[2] > 32 &&
++        f32_ok(dst) && f32_ok(x) && f32_ok(residual) &&
++        x->ne[0] == 2048 && x->ne[1] == dst->ne[2] && ggml_are_same_shape(residual, dst) &&
++        get_misalign_bytes(ctx, p_src) == 0) {
++        ggml_vk_x5_hc_post(ctx, subctx, x, residual, p_src, dst, gate_scale_in ? 1u : 0u, scale_in,
++                           gate_scale_in ? ggml_get_op_params_f32(post, 0) : 1.0f);
++        ctx->x5_hc_ms_tensor = dst;
++        return;
++    }
++
++    ctx->x5_hc_ms_tensor = nullptr;
++
+     vk_pipeline pipeline = comb ? ctx->device->pipeline_dsv4_hc_post_f32 : ctx->device->pipeline_dsv4_hc_post_nocomb_f32;
+     GGML_ASSERT(pipeline != nullptr);
+ 
+@@ -8857,9 +8954,6 @@ void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, con
+ 
+     const vk_subbuffer x_buf = ggml_vk_tensor_subbuffer(ctx, x,        true);
+     const vk_subbuffer r_buf = ggml_vk_tensor_subbuffer(ctx, residual, true);
+-    // with a fused gate, post is scale(sigmoid(scale(p_src))) and the shader applies it to p_src; if gate_scale_in is the sigmoid, the input scale is 1
+-    const ggml_tensor * p_src = gate_scale_in ? gate_scale_in->src[0] : post;
+-    const float scale_in = gate_scale_in && gate_scale_in->op == GGML_OP_SCALE ? ggml_get_op_params_f32(gate_scale_in, 0) : 1.0f;
+     const vk_subbuffer p_buf = ggml_vk_tensor_subbuffer(ctx, p_src,    true);
+     const vk_subbuffer c_buf = comb ? ggml_vk_tensor_subbuffer(ctx, comb, true) : x_buf;
+     const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst,      true);
+@@ -14872,6 +14966,104 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
+         }
+         ctx->prealloc_add_rms_partials = ggml_vk_create_buffer_device(ctx->device, ctx->prealloc_size_add_rms_partials);
+     }
++    if (ctx->prealloc_x5_hc == nullptr || (ctx->prealloc_size_x5_hc > 0 && ctx->prealloc_x5_hc->size < ctx->prealloc_size_x5_hc)) {
++        VK_LOG_MEMORY("ggml_vk_preallocate_buffers(x5_hc_size: " << ctx->prealloc_size_x5_hc << ")");
++        // Resize buffer
++        if (ctx->prealloc_x5_hc != nullptr) {
++            ggml_vk_destroy_buffer(ctx->prealloc_x5_hc);
++        }
++        ctx->prealloc_x5_hc = ggml_vk_create_buffer_device(ctx->device, ctx->prealloc_size_x5_hc);
++    }
++}
++
++// the whole hc mix of qwen4exp, with xn and gate kept out of memory (see x5_hc_down.comp/x5_hc_gate.comp)
++static void ggml_vk_x5_hc_mix(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cgraph * cgraph, int node_idx) {
++    const ggml_tensor * rms_n  = cgraph->nodes[node_idx];
++    const ggml_tensor * x      = rms_n->src[0];
++    const ggml_tensor * gamma  = cgraph->nodes[node_idx + 1]->src[1];
++    const ggml_tensor * w_down = cgraph->nodes[node_idx + 4]->src[0];
++    const ggml_tensor * lo_in  = cgraph->nodes[node_idx + 5];
++    const ggml_tensor * w_up   = cgraph->nodes[node_idx + 8]->src[0];
++    const ggml_tensor * mixed  = cgraph->nodes[node_idx + 10];
++
++    const uint32_t n_embd   = (uint32_t) x->ne[0];
++    const uint32_t n_tokens = (uint32_t) x->ne[2];
++    const float    eps      = ggml_get_op_params_f32(rms_n, 0);
++
++    ggml_vk_x5_hc_ms_alloc(ctx, subctx, n_tokens);
++
++    const vk_subbuffer x_buf  = ggml_vk_tensor_subbuffer(ctx, x,     true);
++    const vk_subbuffer g_buf  = ggml_vk_tensor_subbuffer(ctx, gamma, true);
++    const vk_subbuffer m_buf  = ggml_vk_subbuffer(ctx, ctx->prealloc_x5_hc, 0);
++    const vk_subbuffer l_buf  = ggml_vk_tensor_subbuffer(ctx, lo_in, true);
++
++    // the ms of a token only has to be summed once, x5_hc_post writes it for the next sub-layer
++    if (!ggml_vk_x5_hc_ms_valid(ctx, x)) {
++        vk_pipeline pipeline = ctx->device->pipeline_x5_hc_norm;
++
++        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++
++        const vk_x5_hc_norm_push_constants pc = {
++            n_embd, n_tokens,
++            ggml_vk_nb_elem(x, 0), ggml_vk_nb_elem(x, 1), ggml_vk_nb_elem(x, 2),
++            1, 4,
++            eps,
++        };
++
++        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, m_buf }, pc, { n_tokens, 1, 1 });
++        ggml_vk_sync_buffers(ctx, subctx);
++    }
++
++    {
++        vk_pipeline pipeline = ctx->device->pipeline_x5_hc_down;
++
++        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++
++        const vk_subbuffer w_buf = ggml_vk_tensor_subbuffer(ctx, w_down, true);
++
++        const vk_x5_hc_down_push_constants pc = {
++            n_embd, n_tokens,
++            (uint32_t) lo_in->ne[0],
++            (uint32_t) w_down->ne[0],
++            ggml_vk_nb_elem(x, 0), ggml_vk_nb_elem(x, 1), ggml_vk_nb_elem(x, 2),
++            ggml_vk_nb_elem(gamma, 0), ggml_vk_nb_elem(gamma, 1),
++            1, 4,
++            ggml_vk_nb_elem(lo_in, 0), ggml_vk_nb_elem(lo_in, 1),
++            ggml_get_op_params_f32(lo_in, 0),
++            eps,
++        };
++
++        // 128 rows of W_down per workgroup; the last one covers the rows past the end
++        const uint32_t row_tiles = (uint32_t) ((lo_in->ne[0] + 127) / 128);
++
++        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { w_buf, x_buf, g_buf, m_buf, l_buf }, pc,
++                                  { row_tiles * 128, n_tokens, 1 });
++        ggml_vk_sync_buffers(ctx, subctx);
++    }
++
++    {
++        vk_pipeline pipeline = ctx->device->pipeline_x5_hc_gate;
++
++        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++
++        const vk_subbuffer w_buf = ggml_vk_tensor_subbuffer(ctx, w_up, true);
++        const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, mixed, true);
++
++        const vk_x5_hc_gate_push_constants pc = {
++            n_embd, n_tokens,
++            (uint32_t) w_up->ne[0],
++            ggml_vk_nb_elem(x, 0), ggml_vk_nb_elem(x, 1), ggml_vk_nb_elem(x, 2),
++            ggml_vk_nb_elem(gamma, 0), ggml_vk_nb_elem(gamma, 1),
++            1, 4,
++            ggml_vk_nb_elem(lo_in, 0), ggml_vk_nb_elem(lo_in, 1),
++            ggml_vk_nb_elem(mixed, 0), ggml_vk_nb_elem(mixed, 1),
++            ggml_get_op_params_f32(mixed, 0),
++            eps,
++        };
++
++        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { w_buf, l_buf, x_buf, g_buf, m_buf, d_buf }, pc,
++                                  { n_embd, n_tokens, 1 });
++    }
+ }
+ 
+ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, int node_idx, ggml_tensor *node_begin, int node_idx_begin, bool last_node, bool almost_ready, bool submit){
+@@ -15169,6 +15361,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+ 
+         break;
+     case GGML_OP_RMS_NORM:
++        if (ctx->fused_x5_hc_mix) {
++            // the whole mix is dispatched here (see x5_hc_mix_pattern)
++            ggml_vk_x5_hc_mix(ctx, compute_ctx, cgraph, node_idx);
++            break;
++        }
+         ggml_vk_rms_norm(ctx, compute_ctx, cgraph, node_idx, (float *)node->op_params);
+         break;
+     case GGML_OP_RMS_NORM_BACK:
+@@ -15568,6 +15765,7 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
+     ggml_vk_destroy_buffer(ctx->prealloc_split_k);
+     ggml_vk_destroy_buffer(ctx->prealloc_add_rms_partials);
+     ggml_vk_destroy_buffer(ctx->sync_staging);
++    ggml_vk_destroy_buffer(ctx->prealloc_x5_hc);
+ 
+     ctx->prealloc_y_last_pipeline_used = nullptr;
+     ctx->prealloc_y_last_tensor_used = nullptr;
+@@ -15576,6 +15774,7 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
+     ctx->prealloc_size_x = 0;
+     ctx->prealloc_size_y = 0;
+     ctx->prealloc_size_split_k = 0;
++    ctx->prealloc_size_x5_hc = 0;
+ 
+     for (auto& event : ctx->gc.events) {
+         ctx->device->device.destroyEvent(event);
+@@ -16260,6 +16459,52 @@ static bool ggml_vk_can_fuse_hc_post_sigmoid_gate(const struct ggml_cgraph * cgr
+            ggml_are_same_shape(sigmoid->src[0], scale_out);
+ }
+ 
++// the hc mix of qwen4exp in the x5_hc_* shaders, which only knows the shape of the model
++static bool ggml_vk_can_fuse_x5_hc_mix(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
++    if (!ggml_vk_x5_hc_enabled(ctx)) {
++        return false;
++    }
++    if (!ggml_can_fuse_subgraph(cgraph, node_idx, x5_hc_mix_pattern, { node_idx + 5, node_idx + 10 }) ||
++        !ggml_check_edges(cgraph, node_idx, x5_hc_mix_edges)) {
++        return false;
++    }
++
++    const ggml_tensor * rms_n   = cgraph->nodes[node_idx];
++    const ggml_tensor * mul     = cgraph->nodes[node_idx + 1];
++    const ggml_tensor * mm_down = cgraph->nodes[node_idx + 4];
++    const ggml_tensor * lo_in   = cgraph->nodes[node_idx + 5];
++    const ggml_tensor * view    = cgraph->nodes[node_idx + 6];
++    const ggml_tensor * silu    = cgraph->nodes[node_idx + 7];
++    const ggml_tensor * mm_up   = cgraph->nodes[node_idx + 8];
++    const ggml_tensor * mixed   = cgraph->nodes[node_idx + 10];
++
++    const ggml_tensor * x      = rms_n->src[0];
++    const ggml_tensor * gamma  = mul->src[1];
++    const ggml_tensor * w_down = mm_down->src[0];
++    const ggml_tensor * w_up   = mm_up->src[0];
++
++    auto f32_ok = [&](const ggml_tensor * t) {
++        // the shaders index the tensors from their first element, so no misalignment
++        return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && get_misalign_bytes(ctx, t) == 0;
++    };
++    auto q8_ok = [&](const ggml_tensor * t) {
++        return t->type == GGML_TYPE_Q8_0 && ggml_is_contiguous(t) && get_misalign_bytes(ctx, t) == 0;
++    };
++
++    return x->ne[0] == 2048 && x->ne[1] == 4 && x->ne[3] == 1 && x->ne[2] > 32 &&
++           rms_n->type == GGML_TYPE_F32 && rms_n->src[1] == nullptr &&
++           f32_ok(x) && f32_ok(gamma) && gamma->ne[0] == 2048 && gamma->ne[1] == 4 &&
++           q8_ok(w_down) && w_down->ne[0] == 8192 && w_down->ne[1] == 260 && w_down->ne[2] == 1 &&
++           q8_ok(w_up) && w_up->ne[0] == 256 && w_up->ne[1] == 8192 && w_up->ne[2] == 1 &&
++           mm_down->src[2] == nullptr && mm_up->src[2] == nullptr &&
++           f32_ok(lo_in) && lo_in->ne[0] == 260 && lo_in->ne[1] == x->ne[2] &&
++           ggml_get_op_params_f32(lo_in, 1) == 0.0f &&
++           view->view_offs == 0 && view->ne[0] == 256 && view->ne[1] == x->ne[2] &&
++           ggml_get_unary_op(silu) == GGML_UNARY_OP_SILU &&
++           f32_ok(mixed) && mixed->ne[0] == 2048 && mixed->ne[1] == x->ne[2] &&
++           ggml_get_op_params_i32(mixed, 1) != 0;
++}
++
+ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx, std::initializer_list<enum ggml_op> ops) {
+     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_MUL) {
+         return ggml_vk_can_fuse_unary_mul_pair(cgraph, node_idx);
+@@ -17123,6 +17368,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+     ctx->prealloc_y_last_pipeline_used = nullptr;
+     ctx->prealloc_y_last_tensor_used = nullptr;
+     ctx->prealloc_y_last_k_padded = false;
++    ctx->x5_hc_ms_tensor = nullptr;
+ 
+     if (ctx->prealloc_size_add_rms_partials) {
+         ggml_vk_preallocate_buffers(ctx, nullptr);
+@@ -17217,6 +17463,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         ctx->fused_topk_moe_scale = false;
+         ctx->fused_topk_qsa = false;
+         ctx->fused_hc_post_gate = false;
++        ctx->fused_x5_hc_mix = false;
+         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
+         const char *fusion_string {};
+         if (!ctx->device->disable_fusion) {
+@@ -17252,6 +17499,13 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 fusion_string = "MUL_MAT_ID_MUL";
+                 op_srcs_fused_elementwise[0] = false;
+                 op_srcs_fused_elementwise[1] = true;
++            } else if (ggml_vk_can_fuse_x5_hc_mix(ctx, cgraph, i)) {
++                ctx->num_additional_fused_ops = x5_hc_mix_pattern.size() - 1;
++                // the lo_in read by the inject view is the other output of the fusion
++                ctx->fused_ops_write_mask |= 1 << 5;
++                ctx->fused_x5_hc_mix = true;
++                fusion_string = "X5_HC_MIX";
++                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+             } else if (ggml_can_fuse_subgraph(cgraph, i, rms_norm_mul_rope_view_set_rows_pattern, { i + 4 }) &&
+                        ggml_check_edges(cgraph, i, rms_norm_mul_rope_view_set_rows_edges) &&
+                        // A second use would read an RMS_NORM or MUL result that the fused shader never stores.
+@@ -17474,6 +17728,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 ctx->fused_topk_moe_scale = false;
+                 ctx->fused_topk_qsa = false;
+                 ctx->fused_hc_post_gate = false;
++                ctx->fused_x5_hc_mix = false;
+                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
+                 fusion_string = nullptr;
+             }
+@@ -17594,6 +17849,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+         return;
+     }
+ 
++    // the x5 hc mix group has to stay together, like the fusion patterns below
++    const bool x5_hc_opt = ggml_vk_x5_hc_enabled(ctx);
++
+     auto const &is_empty = [](const ggml_tensor * node) -> bool {
+         return node->op == GGML_OP_NONE || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_TRANSPOSE || node->op == GGML_OP_VIEW || node->op == GGML_OP_PERMUTE;
+     };
+@@ -17750,6 +18008,11 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+             keep_pattern(hc_post_sigmoid_gate_pattern);
+             continue;
+         }
++        if (x5_hc_opt && match_pattern(x5_hc_mix_pattern, first_unused)) {
++            add_pattern_alloc_deps(x5_hc_mix_pattern, first_unused + (int) x5_hc_mix_pattern.size() - 1);
++            keep_pattern(x5_hc_mix_pattern);
++            continue;
++        }
+ 
+         // GATED_DELTA_NET and the copy of its final state: keep them adjacent (see ggml_vk_gdn_state_copy)
+         if (graph->nodes[first_unused]->op == GGML_OP_GATED_DELTA_NET) {
+@@ -17816,7 +18079,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+                 match_pattern(rms_norm_view_set_rows_pattern, j) ||
+                 match_pattern(rope_view_set_rows_pattern, j) ||
+                 match_pattern(hc_post_gate_pattern, j) ||
+-                match_pattern(hc_post_sigmoid_gate_pattern, j)) {
++                match_pattern(hc_post_sigmoid_gate_pattern, j) ||
++                (x5_hc_opt && match_pattern(x5_hc_mix_pattern, j))) {
+                 continue;
+             }
+             bool ok = true;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 68862b4..32b7b26 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1147,6 +1147,11 @@ void process_shaders() {
+     string_to_spv("x5_top_k_rows_f32", "x5_top_k_rows.comp", {{"RES_TYPE", "uint"}});
+ #if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+     string_to_spv("x5_fa_rows", "x5_fa_rows.comp", {}, true, true);
++    // hc mix, see ggml_vk_x5_hc_mix()
++    string_to_spv("x5_hc_norm", "x5_hc_norm.comp", {}, true);
++    string_to_spv("x5_hc_post", "x5_hc_post.comp", {}, true);
++    string_to_spv("x5_hc_down", "x5_hc_down.comp", {}, true, true);
++    string_to_spv("x5_hc_gate", "x5_hc_gate.comp", {}, true, true);
+ #endif
+     string_to_spv("cumsum_f32", "cumsum.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
+     string_to_spv("cumsum_multipass1_f32", "cumsum_multipass1.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_down.comp b/ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_down.comp
+new file mode 100644
+index 0000000..f54a810
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_down.comp
+@@ -0,0 +1,212 @@
++#version 450
++
++// Motore X5: the hc_down projection of the mix, with the group RMSNorm folded into the B operand:
++//
++//   lo_in[t, r] = scale * sum_k W_down[r, k] * x[k % 2048, k / 2048, t] * rinv[t, k / 2048] * gamma[k % 2048, k / 2048]
++//
++// with rinv[t, s] = inversesqrt(ms[t*4 + s] + eps), ms written by x5_hc_norm.comp or x5_hc_post.comp.
++// xn is never stored. W_down is q8_0 [8192, n_rows], and one q8_0 block is exactly one block of K.
++//
++// One workgroup is 128 rows of W_down by 64 tokens; each of the 4 subgroups owns 32 rows (2 coopmat)
++// of the 64 tokens (4 coopmat), so 8 f32 accumulators.
++
++#extension GL_EXT_control_flow_attributes : enable
++#extension GL_EXT_shader_16bit_storage : require
++
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
++
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_memory_scope_semantics : enable
++#extension GL_KHR_cooperative_matrix : require
++
++layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
++
++layout(push_constant) uniform parameter
++{
++    uint n_embd;      // 2048, one stream
++    uint n_tokens;
++    uint n_rows;      // rows of W_down, i.e. the columns of lo_in
++    uint n_k;         // 8192, the columns of W_down
++
++    uint nbx0; uint nbx1; uint nbx2;   // x
++    uint nbxg0; uint nbxg1;            // gamma
++    uint nbm0; uint nbm1;              // ms
++    uint nbl0; uint nbl1;              // lo_in
++
++    float scale;
++    float eps;
++};
++
++layout(binding = 0, std430) readonly buffer W  { uint16_t data_w[]; };
++layout(binding = 1, std430) readonly buffer X  { vec4     data_x[]; };
++layout(binding = 2, std430) readonly buffer G  { vec4     data_g[]; };
++layout(binding = 3, std430) readonly buffer MS { float    data_ms[]; };
++layout(binding = 4, std430) writeonly buffer D { float    data_d[]; };
++
++const uint BM     = 128;  // rows of W_down per workgroup
++const uint BN     = 64;   // tokens per workgroup
++const uint BK     = 32;   // one q8_0 block
++const uint STRIDE = BK / 2 + 4;
++const uint QBLOCK = 17;   // u16 of a q8_0 block: the f16 scale + 32 int8
++
++#define CM_A   coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
++#define CM_B   coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
++#define CM_ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
++
++shared f16vec2 ash[BM * STRIDE];
++shared f16vec2 bsh[BN * STRIDE];
++shared float   rinv_sh[4][BN];
++shared float   stage[4 * 256];
++
++void sg_barrier() {
++    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
++}
++
++void main() {
++    const uint sg   = gl_SubgroupID;
++    const uint lane = gl_SubgroupInvocationID;
++    const uint tid  = gl_LocalInvocationID.x;
++
++    const uint row0 = gl_WorkGroupID.x * BM;
++    const uint tok0 = gl_WorkGroupID.y * BN;
++
++    // rinv of the 64 tokens of the tile, for every stream
++    {
++        const uint s  = tid >> 6;
++        const uint tl = tid & 63u;
++        const uint t  = tok0 + tl;
++        rinv_sh[s][tl] = t < n_tokens ? inversesqrt(data_ms[t * nbm1 + s * nbm0] + eps) : 0.0f;
++    }
++
++    CM_ACC acc[2][4];
++    [[unroll]]
++    for (uint j = 0; j < 2; ++j) {
++        [[unroll]]
++        for (uint c = 0; c < 4; ++c) {
++            acc[j][c] = CM_ACC(0.0f);
++        }
++    }
++
++    const uint n_blk = n_k / BK;
++
++    [[dont_unroll]]
++    for (uint k = 0; k < n_blk; ++k) {
++        // A: one half row per invocation, 16 weights
++        {
++            const uint rl   = tid >> 1;
++            const uint hf = tid & 1u;
++            const uint base = rl * STRIDE + hf * 8u;
++            const uint r    = row0 + rl;
++
++            if (r < n_rows) {
++                // the f16 scale, then the 32 int8: this invocation takes the half selected by hf
++                const uint  b = (r * n_blk + k) * QBLOCK;
++                const float d = unpackHalf2x16(uint(data_w[b])).x;
++
++                [[unroll]]
++                for (uint j = 0; j < 4; ++j) {
++                    const uint   q  = uint(data_w[b + 1u + hf * 8u + 2u * j]) | (uint(data_w[b + 2u + hf * 8u + 2u * j]) << 16);
++                    const i8vec4 v8 = unpack8(int32_t(q));
++                    const vec4   v  = vec4(v8.x, v8.y, v8.z, v8.w) * d;
++
++                    ash[base + 2u * j]      = f16vec2(v.x, v.y);
++                    ash[base + 2u * j + 1u] = f16vec2(v.z, v.w);
++                }
++            } else {
++                // rows past n_rows are never stored, but the tile must hold no garbage
++                [[unroll]]
++                for (uint j = 0; j < 8; ++j) {
++                    ash[base + j] = f16vec2(0.0);
++                }
++            }
++        }
++
++        // B: 8 values of one token, all of them in the stream this block belongs to
++        {
++            const uint tl  = tid >> 2;
++            const uint kb  = (tid & 3u) * 8u;
++            const uint t   = tok0 + tl;
++            const uint s   = (k * BK) / n_embd;
++            const uint dst = tl * STRIDE + kb / 2u;
++
++            if (t < n_tokens) {
++                const float rv = rinv_sh[s][tl];
++                // the K index runs over the n_hc streams one after the other, so x and gamma are
++                // indexed flat (nbx0 == nbxg0 == 1 and the streams are contiguous, checked host side)
++                const uint  li = k * BK + kb;
++                const uint  xi = (t * nbx2 + li) / 4u;
++                const uint  gi = li / 4u;
++
++                const vec4 a0 = (data_x[xi]      * rv) * data_g[gi];
++                const vec4 a1 = (data_x[xi + 1u] * rv) * data_g[gi + 1u];
++
++                bsh[dst]      = f16vec2(a0.x, a0.y);
++                bsh[dst + 1u] = f16vec2(a0.z, a0.w);
++                bsh[dst + 2u] = f16vec2(a1.x, a1.y);
++                bsh[dst + 3u] = f16vec2(a1.z, a1.w);
++            } else {
++                [[unroll]]
++                for (uint j = 0; j < 4; ++j) {
++                    bsh[dst + j] = f16vec2(0.0);
++                }
++            }
++        }
++
++        barrier();
++
++        [[unroll]]
++        for (uint i = 0; i < BK; i += 16u) {
++            CM_A a[2];
++            [[unroll]]
++            for (uint j = 0; j < 2; ++j) {
++                coopMatLoad(a[j], ash, (sg * 32u + j * 16u) * STRIDE + i / 2u, STRIDE, gl_CooperativeMatrixLayoutRowMajor);
++            }
++            [[unroll]]
++            for (uint c = 0; c < 4; ++c) {
++                if (tok0 + c * 16u < n_tokens) {
++                    CM_B b;
++                    coopMatLoad(b, bsh, (c * 16u) * STRIDE + i / 2u, STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
++
++                    [[unroll]]
++                    for (uint j = 0; j < 2; ++j) {
++                        acc[j][c] = coopMatMulAdd(a[j], b, acc[j][c]);
++                    }
++                }
++            }
++        }
++
++        barrier();
++    }
++
++    [[unroll]]
++    for (uint j = 0; j < 2; ++j) {
++        [[unroll]]
++        for (uint c = 0; c < 4; ++c) {
++            if (tok0 + c * 16u >= n_tokens) {
++                continue;
++            }
++            coopMatStore(acc[j][c], stage, sg * 256u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
++            sg_barrier();
++
++            const uint rl = lane & 15u;
++            const uint cb = lane >> 4;
++            const uint r  = row0 + sg * 32u + j * 16u + rl;
++
++            if (r < n_rows) {
++                [[unroll]]
++                for (uint m = 0; m < 4; ++m) {
++                    const uint col = cb + 4u * m;
++                    const uint t   = tok0 + c * 16u + col;
++
++                    if (t < n_tokens) {
++                        data_d[t * nbl1 + r * nbl0] = scale * stage[sg * 256u + col * 16u + rl];
++                    }
++                }
++            }
++            sg_barrier();
++        }
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_gate.comp b/ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_gate.comp
+new file mode 100644
+index 0000000..fb9574c
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_gate.comp
+@@ -0,0 +1,222 @@
++#version 450
++
++// Motore X5: the hc_up gate of the mix, the sigmoid and the mean over the streams, all in one pass:
++//
++//   gate[i0, s, t] = sum_k W_up[s*2048 + i0, k] * silu(lo_in[t, k])
++//   mixed[t, i0]   = scale * sum_s ((x[i0, s, t] * rinv[t, s]) * gamma[i0, s]) * sigmoid(gate[i0, s, t])
++//
++// with rinv[t, s] = inversesqrt(ms[t*4 + s] + eps). gate is never stored. W_up is q8_0 [256, 8192],
++// its rows are (stream, position) and 8 blocks of K of 32 weights cover its columns.
++//
++// One workgroup is 64 positions by the 4 streams by 64 tokens; each of the 4 subgroups owns 16
++// positions of the 4 streams (4 coopmat) of the 64 tokens (4 coopmat), so 16 f32 accumulators.
++
++#extension GL_EXT_control_flow_attributes : enable
++#extension GL_EXT_shader_16bit_storage : require
++
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
++
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_memory_scope_semantics : enable
++#extension GL_KHR_cooperative_matrix : require
++
++layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
++
++layout(push_constant) uniform parameter
++{
++    uint n_embd;      // 2048 positions
++    uint n_tokens;
++    uint n_k;         // 256, the columns of W_up = the rows of lo_in
++
++    uint nbx0; uint nbx1; uint nbx2;   // x
++    uint nbxg0; uint nbxg1;            // gamma
++    uint nbm0; uint nbm1;              // ms
++    uint nbl0; uint nbl1;              // lo_in
++    uint nbd0; uint nbd1;              // mixed
++
++    float scale;
++    float eps;
++};
++
++layout(binding = 0, std430) readonly buffer W  { uint16_t data_w[]; };
++layout(binding = 1, std430) readonly buffer LO { vec4     data_lo[]; };
++layout(binding = 2, std430) readonly buffer X  { float    data_x[]; };
++layout(binding = 3, std430) readonly buffer G  { float    data_g[]; };
++layout(binding = 4, std430) readonly buffer MS { float    data_ms[]; };
++layout(binding = 5, std430) writeonly buffer D { float    data_d[]; };
++
++const uint NP     = 64;   // positions per workgroup
++const uint BN     = 64;   // tokens per workgroup
++const uint BK     = 32;   // one q8_0 block
++const uint STRIDE = BK / 2 + 4;
++const uint QBLOCK = 17;   // u16 of a q8_0 block: the f16 scale + 32 int8
++const uint hc     = 4;    // streams
++
++#define CM_A   coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
++#define CM_B   coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
++#define CM_ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
++
++shared f16vec2 ash[hc * NP * STRIDE];
++shared f16vec2 bsh[BN * STRIDE];
++shared float   rinv_sh[hc][BN];
++shared float   stage[hc * 256];
++
++void sg_barrier() {
++    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
++}
++
++float silu(const float x) {
++    return x / (1.0f + exp(-x));
++}
++
++void main() {
++    const uint sg   = gl_SubgroupID;
++    const uint lane = gl_SubgroupInvocationID;
++    const uint tid  = gl_LocalInvocationID.x;
++
++    const uint pos0 = gl_WorkGroupID.x * NP;
++    const uint tok0 = gl_WorkGroupID.y * BN;
++
++    // rinv of the 64 tokens of the tile, for every stream
++    {
++        const uint s  = tid >> 6;
++        const uint tl = tid & 63u;
++        const uint t  = tok0 + tl;
++        rinv_sh[s][tl] = t < n_tokens ? inversesqrt(data_ms[t * nbm1 + s * nbm0] + eps) : 0.0f;
++    }
++
++    CM_ACC acc[hc][4];
++    [[unroll]]
++    for (uint s = 0; s < hc; ++s) {
++        [[unroll]]
++        for (uint c = 0; c < 4; ++c) {
++            acc[s][c] = CM_ACC(0.0f);
++        }
++    }
++
++    const uint n_blk = n_k / BK;
++
++    [[dont_unroll]]
++    for (uint k = 0; k < n_blk; ++k) {
++        // A: one invocation decodes a whole q8_0 block of a (stream, position) row
++        {
++            const uint s  = tid >> 6;
++            const uint p  = tid & 63u;
++            const uint b  = ((s * n_embd + pos0 + p) * n_blk + k) * QBLOCK;
++            const uint base = (s * NP + p) * STRIDE;
++
++            const float d = unpackHalf2x16(uint(data_w[b])).x;
++
++            [[unroll]]
++            for (uint j = 0; j < 8; ++j) {
++                const uint   q  = uint(data_w[b + 1u + 2u * j]) | (uint(data_w[b + 2u + 2u * j]) << 16);
++                const i8vec4 v8 = unpack8(int32_t(q));
++                const vec4   v  = vec4(v8.x, v8.y, v8.z, v8.w) * d;
++
++                ash[base + 2u * j]      = f16vec2(v.x, v.y);
++                ash[base + 2u * j + 1u] = f16vec2(v.z, v.w);
++            }
++        }
++
++        // B: 8 silu(lo_in) values of one token
++        {
++            const uint tl  = tid >> 2;
++            const uint kb  = (tid & 3u) * 8u;
++            const uint t   = tok0 + tl;
++            const uint dst = tl * STRIDE + kb / 2u;
++
++            if (t < n_tokens) {
++                const uint  li = (t * nbl1 + k * BK + kb) / 4u;
++                const vec4  l0 = data_lo[li];
++                const vec4  l1 = data_lo[li + 1u];
++
++                bsh[dst]      = f16vec2(silu(l0.x), silu(l0.y));
++                bsh[dst + 1u] = f16vec2(silu(l0.z), silu(l0.w));
++                bsh[dst + 2u] = f16vec2(silu(l1.x), silu(l1.y));
++                bsh[dst + 3u] = f16vec2(silu(l1.z), silu(l1.w));
++            } else {
++                [[unroll]]
++                for (uint j = 0; j < 4; ++j) {
++                    bsh[dst + j] = f16vec2(0.0);
++                }
++            }
++        }
++
++        barrier();
++
++        [[unroll]]
++        for (uint i = 0; i < BK; i += 16u) {
++            [[unroll]]
++            for (uint c = 0; c < 4; ++c) {
++                if (tok0 + c * 16u >= n_tokens) {
++                    continue;
++                }
++                CM_B b;
++                coopMatLoad(b, bsh, (c * 16u) * STRIDE + i / 2u, STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
++
++                [[unroll]]
++                for (uint s = 0; s < hc; ++s) {
++                    CM_A a;
++                    coopMatLoad(a, ash, (s * NP + sg * 16u) * STRIDE + i / 2u, STRIDE, gl_CooperativeMatrixLayoutRowMajor);
++                    acc[s][c] = coopMatMulAdd(a, b, acc[s][c]);
++                }
++            }
++        }
++
++        barrier();
++    }
++
++    // the gate of each stream folds into the normalized stream and collapses the streams
++    [[unroll]]
++    for (uint c = 0; c < 4; ++c) {
++        if (tok0 + c * 16u >= n_tokens) {
++            continue;
++        }
++        float sum[4];
++        [[unroll]]
++        for (uint m = 0; m < 4; ++m) {
++            sum[m] = 0.0f;
++        }
++
++        // the stage zone of this subgroup: row rl = position, column col = token
++        const uint rl  = lane & 15u;
++        const uint cb  = lane >> 4;
++        const uint pos = pos0 + sg * 16u + rl;
++
++        // gamma is contiguous, so its position stride is 1 and the stream stride is nbxg1
++        [[unroll]]
++        for (uint s = 0; s < hc; ++s) {
++            coopMatStore(acc[s][c], stage, sg * 256u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
++            sg_barrier();
++
++            const uint xb = pos * nbx0 + s * nbx1;
++
++            [[unroll]]
++            for (uint m = 0; m < 4; ++m) {
++                const uint col = cb + 4u * m;
++                const uint t   = tok0 + c * 16u + col;
++
++                if (t < n_tokens) {
++                    const float gate = stage[sg * 256u + col * 16u + rl];
++                    const float g    = 1.0f / (1.0f + exp(-gate));
++
++                    sum[m] += ((data_x[xb + t * nbx2] * rinv_sh[s][c * 16u + col]) * data_g[s * nbxg1 + pos]) * g;
++                }
++            }
++            sg_barrier();
++        }
++
++        [[unroll]]
++        for (uint m = 0; m < 4; ++m) {
++            const uint col = cb + 4u * m;
++            const uint t   = tok0 + c * 16u + col;
++
++            if (t < n_tokens) {
++                data_d[t * nbd1 + pos * nbd0] = scale * sum[m];
++            }
++        }
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_norm.comp b/ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_norm.comp
+new file mode 100644
+index 0000000..ca485aa
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_norm.comp
+@@ -0,0 +1,71 @@
++#version 450
++
++// Motore X5: mean square of every hc stream of every token, the rinv input of x5_hc_down.comp and
++// x5_hc_gate.comp:
++//
++//   ms[t*4 + s] = sum_i0 x[i0, s, t]^2 / n_embd
++//
++// One workgroup per token. Only dispatched when the DSV4_HC_POST of the previous sub-layer did not
++// already write ms (see x5_hc_post.comp). Fixed shape: 4 streams of n_embd contiguous f32.
++
++#extension GL_EXT_control_flow_attributes : enable
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++
++layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
++
++layout(push_constant) uniform parameter
++{
++    uint n_embd;      // 2048
++    uint n_tokens;
++
++    uint nbx0; uint nbx1; uint nbx2;   // x
++    uint nbm0; uint nbm1;              // ms
++
++    float eps;
++};
++
++layout(binding = 0, std430) readonly  buffer X  { vec4  data_x[]; };
++layout(binding = 1, std430) writeonly buffer MS { float data_ms[]; };
++
++const uint hc = 4;
++
++// one partial per subgroup and stream
++shared float sh[hc][4];
++
++void main() {
++    const uint tid  = gl_LocalInvocationID.x;
++    const uint it   = gl_WorkGroupID.x;
++    const uint sg   = gl_SubgroupID;
++    const uint lane = gl_SubgroupInvocationID;
++
++    // n_embd / 4 vec4 per stream, 2 per invocation
++    const uint x4   = (it * nbx2) / 4;
++    const uint row4 = nbx1 / 4;
++
++    float sum[hc];
++    [[unroll]]
++    for (uint s = 0; s < hc; ++s) {
++        float acc = 0.0f;
++        [[unroll]]
++        for (uint j = 0; j < 2; ++j) {
++            const vec4 v = data_x[x4 + s * row4 + j * 256 + tid];
++            acc += dot(v, v);
++        }
++        sum[s] = acc;
++    }
++
++    [[unroll]]
++    for (uint s = 0; s < hc; ++s) {
++        const float v = subgroupAdd(sum[s]);
++        if (lane == 0) {
++            sh[s][sg] = v;
++        }
++    }
++    barrier();
++
++    if (tid < hc) {
++        const float v = sh[tid][0] + sh[tid][1] + sh[tid][2] + sh[tid][3];
++        data_ms[it * nbm1 + tid * nbm0] = v / float(n_embd);
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_post.comp b/ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_post.comp
+new file mode 100644
+index 0000000..8dd74ba
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/x5_hc_post.comp
+@@ -0,0 +1,93 @@
++#version 450
++
++// Motore X5: DSV4_HC_POST with identity comb and hc = 4, plus the mean square of every output
++// stream, which is the rinv input of the next sub-layer's mix (see x5_hc_norm.comp):
++//
++//   dst[i0, idst, t] = x[i0, t] * post[idst, t] + residual[i0, idst, t]
++//   ms[t*4 + idst]   = sum_i0 dst[i0, idst, t]^2 / n_embd
++//
++// One workgroup per token, 8 iterations over n_embd = 2048 values. Same post weights as
++// dsv4_hc_post.comp, including the sigmoid folded in the shader.
++
++#extension GL_EXT_control_flow_attributes : enable
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++
++layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
++
++layout(push_constant) uniform parameter
++{
++    uint n_embd;      // 2048
++    uint n_tokens;
++
++    uint nbx0; uint nbx1;              // x
++    uint nbr0; uint nbr1; uint nbr2;   // residual
++    uint nbp0; uint nbp1;              // post
++    uint nbd0; uint nbd1; uint nbd2;   // dst
++    uint nbm0; uint nbm1;              // ms
++
++    uint gate;               // post = gate_scale_out*sigmoid(gate_scale_in*p)
++    float gate_scale_in;
++    float gate_scale_out;
++};
++
++layout(binding = 0, std430) readonly  buffer X { float data_x[]; };
++layout(binding = 1, std430) readonly  buffer R { float data_r[]; };
++layout(binding = 2, std430) readonly  buffer P { float data_p[]; };
++layout(binding = 3, std430) writeonly buffer D { float data_d[]; };
++layout(binding = 4, std430) writeonly buffer MS { float data_ms[]; };
++
++const uint hc = 4;
++
++shared float post_s[hc];
++shared float sh[hc][4];
++
++void main() {
++    const uint tid  = gl_LocalInvocationID.x;
++    const uint it   = gl_WorkGroupID.x;
++    const uint sg   = gl_SubgroupID;
++    const uint lane = gl_SubgroupInvocationID;
++
++    if (tid < hc) {
++        const float p = data_p[tid * nbp0 + it * nbp1];
++        post_s[tid] = gate != 0 ? (1.0f / (1.0f + exp(-(p * gate_scale_in)))) * gate_scale_out : p;
++    }
++    barrier();
++
++    const uint xb = it * nbx1;
++    const uint rb = it * nbr2;
++    const uint db = it * nbd2;
++
++    float sum[hc];
++    [[unroll]]
++    for (uint s = 0; s < hc; ++s) {
++        sum[s] = 0.0f;
++    }
++
++    [[unroll]]
++    for (uint j = 0; j < 8; ++j) {
++        const uint i0 = j * 256 + tid;
++        const float xv = data_x[xb + i0 * nbx0];
++
++        [[unroll]]
++        for (uint idst = 0; idst < hc; ++idst) {
++            const float v = xv * post_s[idst] + data_r[rb + i0 * nbr0 + idst * nbr1];
++            data_d[db + i0 * nbd0 + idst * nbd1] = v;
++            sum[idst] += v * v;
++        }
++    }
++
++    [[unroll]]
++    for (uint s = 0; s < hc; ++s) {
++        const float v = subgroupAdd(sum[s]);
++        if (lane == 0) {
++            sh[s][sg] = v;
++        }
++    }
++    barrier();
++
++    if (tid < hc) {
++        const float v = sh[tid][0] + sh[tid][1] + sh[tid][2] + sh[tid][3];
++        data_ms[it * nbm1 + tid * nbm0] = v / float(n_embd);
++    }
++}
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index b3e0a83..42fd0e9 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -5666,6 +5666,79 @@ struct test_dsv4_hc_chain : public test_case {
+     }
+ };
+ 
++// two qwen4exp sub-layers in a row: the hc mix of the model graph (see x5_hc_mix_pattern)
++struct test_x5_hc_mix : public test_case {
++    const int64_t n_tokens;
++
++    test_x5_hc_mix(int64_t n_tokens = 1024) : n_tokens(n_tokens) {}
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "DSV4_HC_POST";
++    }
++
++    std::string vars() override {
++        return VARS_TO_STR1(n_tokens);
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    double max_nmse_err(ggml_backend_t backend) override {
++        return is_htp_backend(backend) ? 5e-3 : 5e-4;
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        constexpr int64_t n_embd = 2048;
++        constexpr int64_t n_hc   = 4;
++        constexpr int64_t n_lo   = 256;
++
++        ggml_tensor * res_hc = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_hc, n_tokens);
++
++        // mix -> combine -> mix -> combine: the combine of a sub-layer writes the ms the next mix reads
++        for (int l = 0; l < 2; ++l) {
++            ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_hc);
++            ggml_tensor * w_down = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_hc * n_embd, n_lo + n_hc);
++            ggml_tensor * w_up   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_lo, n_hc * n_embd);
++
++            // the same nodes as llama_model_qwen4exp::graph::build_hc_mix
++            ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, res_hc, 1e-5f), w_norm);
++            xn = ggml_reshape_2d(ctx, xn, n_hc * n_embd, n_tokens);
++
++            ggml_tensor * lo_inject = ggml_scale(ctx, ggml_mul_mat(ctx, w_down, xn), 1.0f / (float) n_hc);
++            ggml_tensor * lo        = ggml_view_2d(ctx, lo_inject, n_lo, n_tokens, lo_inject->nb[1], 0);
++            ggml_tensor * inject    = ggml_view_2d(ctx, lo_inject, n_hc, n_tokens, lo_inject->nb[1],
++                                                   ggml_row_size(lo_inject->type, n_lo));
++
++            ggml_tensor * gate  = ggml_mul_mat(ctx, w_up, ggml_silu(ctx, lo));
++            ggml_tensor * mixed = ggml_dsv4_hc_pre_gated(ctx,
++                    ggml_reshape_3d(ctx, xn,   n_embd, n_hc, n_tokens),
++                    ggml_reshape_3d(ctx, gate, n_embd, n_hc, n_tokens), 1.0f / (float) n_hc);
++
++            // the sub-layer is the identity: mixed is also the block output of the combine
++            ggml_tensor * w = ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f);
++            res_hc = ggml_dsv4_hc_post(ctx, mixed, res_hc, w, nullptr);
++        }
++
++        ggml_set_name(res_hc, "out");
++        return res_hc;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++            if (t->op != GGML_OP_NONE) {
++                continue;
++            }
++            if (t->type == GGML_TYPE_F32 && ggml_n_dims(t) == 3) {
++                init_tensor_uniform(t, -1.0f, 1.0f);    // the residual streams
++            } else if (t->type == GGML_TYPE_F32) {
++                init_tensor_uniform(t, 0.5f, 1.5f);     // the gamma of the grouped norm
++            } else {
++                init_tensor_uniform(t, -0.5f, 0.5f);    // the q8_0 projections
++            }
++        }
++    }
++};
++
+ 
+ // GGML_OP_SSM_CONV
+ struct test_ssm_conv : public test_case {
+@@ -13192,6 +13265,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+ 
++    // the hc mix of qwen4exp at its real shape, with a partial last token tile
++    for (int64_t n_tokens : {33, 64, 100, 1024}) {
++        test_cases.emplace_back(new test_x5_hc_mix(n_tokens));
++    }
++
+     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+         // blocks with extra cells and scores (k-pool)
+         test_cases.emplace_back(new test_top_k_mask(type));
+-- 
+2.53.0
+

@@ -1,0 +1,318 @@
+From 326bc8ae8022abdee3776eaa94268ee994fb321f Mon Sep 17 00:00:00 2001
+From: Motore X5 <motore@localhost>
+Date: Thu, 10 Dec 2026 19:52:45 +0100
+Subject: [PATCH 05/12] vulkan: x5_mm_id, tile for MUL_MAT_ID with many tokens
+ (written by qwen3.8-flash-next)
+
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |  1 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 74 +++++++++++++++++++
+ .../ggml-vulkan/vulkan-shaders/mul_mm.comp    | 45 ++++++++++-
+ .../vulkan-shaders/mul_mm_funcs.glsl          | 36 +++++++++
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |  6 ++
+ tests/test-backend-ops.cpp                    |  9 +++
+ 6 files changed, 168 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index afec417..3f9fe2c 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1046,6 +1046,7 @@ struct vk_device_struct {
+     vk_pipeline pipeline_top_k_mask_f32;
+     vk_pipeline pipeline_top_k_rows[3][3]; // [i32 lists, f16 masks, f32 masks][rows per list: 1, up to 8, up to 32]
+     vk_pipeline pipeline_x5_fa_rows;
++    vk_pipeline pipeline_x5_mm_id[GGML_TYPE_COUNT];
+     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
+     vk_pipeline pipeline_im2col_f32, pipeline_im2col_f32_f16;
+     vk_pipeline pipeline_im2col_3d_f32, pipeline_im2col_3d_f32_f16;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 8467657..6ac0c0e 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -2190,6 +2190,47 @@ static void ggml_vk_conv_halo_cm1_tile(uint32_t bs_k, uint32_t nt, uint32_t fn,
+ 
+ static constexpr uint32_t matmul_fp16_vector_width = 8;
+ 
++// Tile of the x5 MUL_MAT_ID coopmat pipelines, GGML_VK_X5_MM_ID_TILE="BLOCK_SIZE,BM,BN".
++// WM follows from the tile: every warp owns BM / (BLOCK_SIZE / 64) rows.
++static void ggml_vk_x5_mm_id_tile(uint32_t& block_size, uint32_t& bm, uint32_t& bn) {
++    block_size = 256;
++    bm = 128;
++    bn = 64;
++
++    const char* s = getenv("GGML_VK_X5_MM_ID_TILE");
++    if (s == nullptr) {
++        return;
++    }
++
++    uint32_t values[3] = { 0, 0, 0 };
++    for (uint32_t i = 0; i < 3; ++i) {
++        char* end = nullptr;
++        const unsigned long value = strtoul(s, &end, 10);
++        if (end == s || value > 1024) {
++            return;
++        }
++        values[i] = (uint32_t)value;
++        if (i < 2) {
++            if (*end != ',') {
++                return;
++            }
++            s = end + 1;
++        } else if (*end != '\0') {
++            return;
++        }
++    }
++
++    const uint32_t wm = values[1] / (values[0] / 64);
++    if ((values[0] == 64 || values[0] == 128 || values[0] == 256) &&
++        (values[1] == 64 || values[1] == 128) &&
++        (values[2] == 32 || values[2] == 64 || values[2] == 128) &&
++        wm % 16 == 0) {
++        block_size = values[0];
++        bm = values[1];
++        bn = values[2];
++    }
++}
++
+ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     VK_LOG_DEBUG("ggml_vk_load_shaders(" << device->name << ")");
+ 
+@@ -4482,6 +4523,28 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         device->properties.limits.maxComputeSharedMemorySize >= 32768 && device->properties.limits.maxComputeWorkGroupInvocations >= 256) {
+         ggml_vk_create_pipeline(device, device->pipeline_x5_fa_rows, "x5_fa_rows", x5_fa_rows_cm1_len, x5_fa_rows_cm1_data, "main", 6, sizeof(vk_x5_fa_rows_push_constants), {1, 1, 1}, {}, 1, true, true, 64);
+     }
++
++    // MUL_MAT_ID over many tokens, warps split the rows, see X5_MM_ID in mul_mm.comp
++    {
++        uint32_t block_size = 0;
++        uint32_t bm = 0;
++        uint32_t bn = 0;
++        ggml_vk_x5_mm_id_tile(block_size, bm, bn);
++        const uint32_t wm = bm / (block_size / 64);
++        if (device->coopmat1_fa_support && device->coopmat_support_16x16x16_f32acc && device->fp16 && device->subgroup_size == 64 &&
++            device->uma && device->architecture == vk_device_architecture::AMD_RDNA3 &&
++            device->properties.limits.maxComputeSharedMemorySize >= 32768 && device->properties.limits.maxComputeWorkGroupInvocations >= 256) {
++#define X5_MM_ID_CREATE(TYPE, TSTR) \
++            ggml_vk_create_pipeline(device, device->pipeline_x5_mm_id[TYPE], "x5_mm_id_" #TSTR, x5_mm_id_##TSTR##_f32_cm1_len, x5_mm_id_##TSTR##_f32_cm1_data, "main", 5, sizeof(vk_mat_mat_id_push_constants), { bm, bn, 1 }, { block_size, bm, bn, 32, wm, bn, 2, 16, 16, 16, 64, 1 }, 1, false, true, 64);
++            X5_MM_ID_CREATE(GGML_TYPE_IQ3_S, iq3_s)
++            X5_MM_ID_CREATE(GGML_TYPE_IQ3_XXS, iq3_xxs)
++            X5_MM_ID_CREATE(GGML_TYPE_IQ2_S, iq2_s)
++            X5_MM_ID_CREATE(GGML_TYPE_IQ2_XS, iq2_xs)
++            X5_MM_ID_CREATE(GGML_TYPE_IQ2_XXS, iq2_xxs)
++            X5_MM_ID_CREATE(GGML_TYPE_IQ1_M, iq1_m)
++#undef X5_MM_ID_CREATE
++        }
++    }
+ #endif
+ 
+     {
+@@ -9018,6 +9081,17 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context&
+ 
+     vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, nei1, aligned, true);
+ 
++    // Many tokens per expert: the x5 tile gives each warp its own rows, see X5_MM_ID in mul_mm.comp
++    static const bool x5_mm_id_disabled = getenv("GGML_VK_DISABLE_X5_MM_ID") != nullptr;
++    if (!x5_mm_id_disabled) {
++        const vk_pipeline x5_pipeline = ctx->device->pipeline_x5_mm_id[src0->type];
++        if (x5_pipeline && !qx_needs_dequant && !qy_needs_dequant && !quantize_y && src1->type == GGML_TYPE_F32 &&
++            aligned && nei1 > 32 && ne00 % 256 == 0 && ne01 % x5_pipeline->wg_denoms[0] == 0 &&
++            ggml_nbytes(src0) <= ctx->device->properties.limits.maxStorageBufferRange) {
++            pipeline = x5_pipeline;
++        }
++    }
++
+     const uint32_t bn = pipeline->wg_denoms[1];
+     const uint64_t max_tiles = ggml_vk_mul_mat_id_max_tiles(n_as, nei0 * nei1, bn);
+     const uint64_t row_ids_offset = 1 + 2 * max_tiles;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp
+index 970ea7a..61bd03a 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp
+@@ -345,9 +345,13 @@ void main() {
+ 
+ #ifdef MUL_MAT_ID
+     load_row_ids(row_begin);
++#ifdef X5_MM_ID
++    const uint n_cols = (_ne1 + TN - 1) / TN;  // columns of TN tokens in use
++#else
+     uint required_work_items = _ne1 * BK / LOAD_VEC_B_EFF / LOAD_VEC_BATCH_B;
+     uint required_warp_c = (_ne1 + WN - 1) / WN;
+ #endif
++#endif
+ 
+ #ifdef MUL_MAT_ID
+     const uint start_k = 0;
+@@ -381,6 +385,10 @@ void main() {
+     coopmat<FLOAT_TYPE, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> cache_a;
+     coopmat<FLOAT_TYPE, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> cache_b;
+     coopmat<ACC_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> sums[cms_per_row * cms_per_col];
++#ifdef X5_MM_ID
++    // A tiles of the warp's rows, kept in registers across the column loop
++    coopmat<FLOAT_TYPE, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> rows_a[cms_per_row];
++#endif
+ 
+     [[unroll]] for (uint i = 0; i < cms_per_row * cms_per_col; i++) {
+         sums[i] = coopmat<ACC_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0.0f);
+@@ -401,20 +409,28 @@ void main() {
+ #endif
+ 
+     for (uint block = start_k; block < end_k; block += BK) {
++#if defined(X5_MM_ID) && defined(DATA_A_IQ3_S)
++        x5_load_a_iq3s(pos_a);
++#else
+         [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) {
+             load_a_to_shmem(pos_a, loadr_a, loadc_a + l, ir * BM + loadc_a + l, block, end_k);
+         }
+-        #ifdef MUL_MAT_ID
++#endif
++        #if defined(MUL_MAT_ID) && !defined(X5_MM_ID)
+         if (gl_LocalInvocationID.x < required_work_items) {
+         #endif
+         [[unroll]] for (uint l = 0; l < BN; l += loadstride_b) {
+-#if !defined(MUL_MAT_ID)
++#if defined(X5_MM_ID)
++            if (loadc_b + l < _ne1) {
++                load_b_to_shmem(pos_b, loadr_b, loadc_b + l, ic, _ne1, block, end_k);
++            }
++#elif !defined(MUL_MAT_ID)
+             load_b_to_shmem(pos_b, loadr_b, loadc_b + l, ic * BN + loadc_b + l, block, end_k);
+ #else
+             load_b_to_shmem(pos_b, loadr_b, loadc_b + l, ic, _ne1, block, end_k);
+ #endif
+         }
+-        #ifdef MUL_MAT_ID
++        #if defined(MUL_MAT_ID) && !defined(X5_MM_ID)
+         }
+         #endif
+ 
+@@ -424,6 +440,22 @@ void main() {
+         pos_b += BK / LOAD_VEC_B_EFF;
+ 
+ #ifdef COOPMAT
++#ifdef X5_MM_ID
++        [[unroll]] for (uint i = 0; i < BK; i += TK) {
++            [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
++                coopMatLoad(rows_a[cm_row], buf_a, a_shmem_index(warp_r * WM + cm_row * TM, i / 2), a_shmem_stride(), gl_CooperativeMatrixLayoutRowMajor);
++            }
++            [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
++                if (cm_col < n_cols) {
++                    coopMatLoad(cache_b, buf_b, cm_col * TN * SHMEM_STRIDE + i / 2, SHMEM_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
++
++                    [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
++                        sums[cm_col * cms_per_row + cm_row] = coopMatMulAdd(rows_a[cm_row], cache_b, sums[cm_col * cms_per_row + cm_row]);
++                    }
++                }
++            }
++        }
++#else
+ #ifdef MUL_MAT_ID
+         if (warp_c < required_warp_c) {
+ #endif
+@@ -442,6 +474,7 @@ void main() {
+ #ifdef MUL_MAT_ID
+         }
+ #endif
++#endif
+ #else
+         [[unroll]] for (uint i = 0; i < BK / BK_STEP; i++) {
+             // Load from shared into cache
+@@ -517,6 +550,12 @@ void main() {
+ #ifdef MUL_MAT_ID
+     [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
+         [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
++#ifdef X5_MM_ID
++            // n_cols is uniform in the workgroup, so skipping both barriers is safe
++            if (cm_col >= n_cols) {
++                continue;
++            }
++#endif
+             coopMatStore(sums[cm_col * cms_per_row + cm_row], coopmat_stage, warp_i * TM * TN, TM, gl_CooperativeMatrixLayoutColumnMajor);
+ 
+             barrier();
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl
+index f373bd2..42bd123 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl
+@@ -658,6 +658,42 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
+ #endif
+ }
+ 
++#if defined(X5_MM_ID) && defined(DATA_A_IQ3_S)
++// one invocation decodes 16 consecutive weights of a row
++void x5_load_a_iq3s(const uint pos_a) {
++    [[unroll]] for (uint l = 0; l < 2 * BM; l += BLOCK_SIZE) {
++        const uint t    = gl_LocalInvocationID.x + l;
++        if (t >= 2 * BM) {
++            continue;
++        }
++        const uint m    = t >> 1;
++        const uint half_bk = t & 1;
++        const uint idx  = pos_a + m * p.stride_a / LOAD_VEC_A + 4 * half_bk; // in vectors of 4 weights
++        const uint ib   = idx / 64;
++        const uint hs   = (idx % 64) / 4;                                    // 16 of these per block of 256 weights
++
++        const uint qs0  = uint(data_a_packed16[ib].qs[2 * hs]);
++        const uint qs1  = uint(data_a_packed16[ib].qs[2 * hs + 1]);
++        const uint sg   = uint(data_a_packed16[ib].signs[hs]);               // bit i: weight i is negative
++        const uint qh   = uint(data_a[ib].qh[hs / 2]) >> (4 * (hs & 1));     // ninth bits of the 4 grid indices
++        const uint sc   = (uint(data_a[ib].scales[hs / 4]) >> (4 * ((hs / 2) & 1))) & 0xF;
++        const float db  = float(data_a[ib].d) * float(1 + 2 * sc);
++
++        const uint g[4] = uint[4](iq3s_grid[(qs0 & 0xFF) | ((qh << 8) & 0x100)],
++                                  iq3s_grid[(qs0 >> 8)   | ((qh << 7) & 0x100)],
++                                  iq3s_grid[(qs1 & 0xFF) | ((qh << 6) & 0x100)],
++                                  iq3s_grid[(qs1 >> 8)   | ((qh << 5) & 0x100)]);
++
++        [[unroll]] for (uint j = 0; j < 4; ++j) {
++            const vec4 v = db * vec4(unpack8(g[j]));
++            const uint s = sg >> (4 * j);
++            store_a(m, 8 * half_bk + 2 * j,     FLOAT_TYPEV2((s & 1) != 0 ? -v.x : v.x, (s & 2) != 0 ? -v.y : v.y));
++            store_a(m, 8 * half_bk + 2 * j + 1, FLOAT_TYPEV2((s & 4) != 0 ? -v.z : v.z, (s & 8) != 0 ? -v.w : v.w));
++        }
++    }
++}
++#endif
++
+ #if !defined(MUL_MAT_ID)
+ void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uint idx_n, const uint block, const uint end_k) {
+ #if LOAD_VEC_B == 8
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index d341e78..68862b4 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -658,6 +658,12 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
+                 string_to_spv(shader_name + "_" + tname + "_f32" + dot2_sfx, source_name, merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"LOAD_VEC_A", lva}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f32}, {"B_TYPE_SCALAR", "float"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}), fp16, coopmat, coopmat2, f16acc);
+             }
+ 
++            // x5: MUL_MAT_ID over many tokens, warps split the rows, see X5_MM_ID in mul_mm.comp
++            if (matmul_id_type == MatMulIdType::SUBGROUP && coopmat && !coopmat2 && fp16 && !f16acc && !dot2 &&
++                (tname == "iq3_s" || tname == "iq3_xxs" || tname == "iq2_s" || tname == "iq2_xs" || tname == "iq2_xxs" || tname == "iq1_m")) {
++                string_to_spv("x5_mm_id_" + tname + "_f32", source_name, merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"LOAD_VEC_A", lva}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f32}, {"B_TYPE_SCALAR", "float"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"X5_MM_ID", "1"}}), fp16, coopmat, coopmat2, f16acc);
++            }
++
+ #if defined(GGML_VULKAN_FLOAT_E2M1_GLSLC_SUPPORT) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
+             if ((tname == "mxfp4" || tname == "nvfp4") && (coopmat || coopmat2)) {
+                 string_to_spv(shader_name + "_" + tname + "_f16_ocp" + dot2_sfx, source_name, merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"USE_OCP_FP4", "1"}, {"LOAD_VEC_A", lva}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f16}, {"B_TYPE_SCALAR", "float16_t"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}}), fp16, coopmat, coopmat2, f16acc);
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 7d04fb8..96721a8 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -13258,6 +13258,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+ 
++    // experts with many tokens, the x5_mm_id tile of mul_mm.comp
++    for (ggml_type type : {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ1_M}) {
++        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 8, true,  512,  64, 2048));
++        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 8, false, 2048, 64,  512));
++        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 4, true,  128,  33,  256));
++    }
++    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ3_S, GGML_TYPE_F32, 256, 8, true,  512, 1024, 2048));
++    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ3_S, GGML_TYPE_F32, 256, 8, false, 2048, 1024,  512));
++
+     // glu ops
+     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
+         for (int v : {0, 1}) {
+-- 
+2.53.0
+

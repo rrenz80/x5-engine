@@ -1,0 +1,419 @@
+From 7e75f677c8ec08c0da7bbbc6b2dcf3b8a54f79e2 Mon Sep 17 00:00:00 2001
+From: rrenz80 <lorenzo.mirgaldi@gmail.com>
+Date: Sat, 12 Dec 2026 10:55:10 +0100
+Subject: [PATCH 19/19] vulkan: fuse rms_norm with the scalar scale of the
+ gated delta net l2 norm (written by qwen3.8-flash-next)
+
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |   7 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 132 +++++++++++++++++-
+ .../ggml-vulkan/vulkan-shaders/rms_norm.comp  |   8 ++
+ .../vulkan-shaders/rms_norm_partials.comp     |   7 +
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   3 +
+ tests/test-backend-ops.cpp                    |  72 ++++++++++
+ 6 files changed, 226 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 2ace61a..71c46fa 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -726,6 +726,9 @@ enum rms_norm_mode {
+     RMS_NORM_MUL_ROPE,
+     RMS_NORM_MUL_ROPE_VIEW_SET_ROWS,
+     RMS_NORM_VIEW_SET_ROWS,
++    // {RMS_NORM, SCALE} of the gated-delta-net l2 norm (build_gdn_l2_norm): the SCALE factor is a
++    // scalar in op_params, so the norm result never reaches memory. See ggml_vk_can_fuse_rms_norm_scale.
++    RMS_NORM_SCALE,
+     RMS_NORM_COUNT,
+ };
+ 
+@@ -993,6 +996,10 @@ struct vk_device_struct {
+     vk_pipeline pipeline_rms_norm_set_rows_f32_f16;
+     vk_pipeline pipeline_rms_norm_partials_f32;
+     vk_pipeline pipeline_rms_norm_mul_partials_f32;
++    // f32 rms_norm with the factor of a following SCALE folded into the epilogue; created only when
++    // GGML_VK_DISABLE_X5_RMS_SCALE is absent
++    std::array<vk_pipeline, 3> pipeline_rms_norm_scale_f32 {};
++    vk_pipeline pipeline_rms_norm_scale_partials_f32 {};
+     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_f32_f32;
+     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_f32_f16;
+     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_bf16_bf16;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 56ace4b..f77f7d9 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4253,6 +4253,19 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_partials_f32, "rms_norm_partials_f32", rms_norm_partials_f32_len, rms_norm_partials_f32_data, "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 0}, 1, true);
+     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_partials_f32, "rms_norm_mul_partials_f32", rms_norm_partials_f32_len, rms_norm_partials_f32_data, "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1}, 1, true);
+ 
++    // The l2 norm of the gated delta net reaches the graph as RMS_NORM + SCALE (build_gdn_l2_norm),
++    // and rms_norm_scale_f32 does that pair in one pass with the factor folded into the epilogue.
++    // GGML_VK_DISABLE_X5_RMS_SCALE leaves the pipelines null, so both dispatches stay as in v0.11.
++    // See ggml_vk_can_fuse_rms_norm_scale() and the reorder pull in ggml_vk_graph_optimize().
++    if (getenv("GGML_VK_DISABLE_X5_RMS_SCALE") == nullptr) {
++        for (uint32_t i = 0; i < 3; ++i) {
++            const uint32_t block_size = 128u << i;
++            const std::string suffix = "_" + std::to_string(block_size);
++            ggml_vk_create_pipeline2(device, device->pipeline_rms_norm_scale_f32[i], "rms_norm_scale_f32" + suffix, RMS_SHADER(rms_norm_scale_f32), "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 0, 0, block_size, rms_unroll}, 1, true, rms_subgroups);
++        }
++        ggml_vk_create_pipeline(device, device->pipeline_rms_norm_scale_partials_f32, "rms_norm_scale_partials_f32", rms_norm_scale_partials_f32_len, rms_norm_scale_partials_f32_data, "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 0}, 1, true);
++    }
++
+     if (sizeof(vk_op_rms_norm_mul_rope_push_constants) <= device->properties.limits.maxPushConstantsSize) {
+         for (uint32_t i = 0; i < 3; ++i) {
+             const uint32_t block_size = 128u << i;
+@@ -11954,7 +11967,16 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const
+     case GGML_OP_RMS_NORM:
+         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+             if (ctx->do_add_rms_partials) {
+-                return ctx->fused_rms_norm_mode == RMS_NORM_MUL ? ctx->device->pipeline_rms_norm_mul_partials_f32 : ctx->device->pipeline_rms_norm_partials_f32;
++                if (ctx->fused_rms_norm_mode == RMS_NORM_MUL) {
++                    return ctx->device->pipeline_rms_norm_mul_partials_f32;
++                }
++                if (ctx->fused_rms_norm_mode == RMS_NORM_SCALE) {
++                    return ctx->device->pipeline_rms_norm_scale_partials_f32;
++                }
++                return ctx->device->pipeline_rms_norm_partials_f32;
++            }
++            if (ctx->fused_rms_norm_mode == RMS_NORM_SCALE) {
++                return ggml_vk_rms_norm_pipeline(ctx->device->pipeline_rms_norm_scale_f32, src0->ne[0]);
+             }
+             return ggml_vk_rms_norm_pipeline(ctx->device->pipeline_rms_norm[0][ctx->fused_rms_norm_mode == RMS_NORM_MUL], src0->ne[0]);
+         }
+@@ -13710,6 +13732,16 @@ static bool ggml_vk_x5_conv_enabled(const ggml_backend_vk_context * ctx) {
+     return !disabled && !ctx->device->disable_graph_optimize && ctx->device->pipeline_x5_conv != nullptr;
+ }
+ 
++// Same shape of switch for the {RMS_NORM, SCALE} pair the gated delta net's l2 norm leaves in the
++// graph: GGML_VK_DISABLE_X5_RMS_SCALE leaves both dispatches and the v0.11 node order. It gates the
++// fusion check and the reorder pull together - one without the other would fuse nothing (the pair is
++// 7-8 nodes apart in the model) or reorder for nothing.
++static bool ggml_vk_x5_rms_scale_enabled(const ggml_backend_vk_context * ctx) {
++    static const bool disabled = getenv("GGML_VK_DISABLE_X5_RMS_SCALE") != nullptr;
++
++    return !disabled && !ctx->device->disable_graph_optimize && ctx->device->pipeline_rms_norm_scale_f32[0] != nullptr;
++}
++
+ // the chain of x5-conv-chain.h plus what a dispatch needs on top of the shape. Every index the shader
+ // uses is an f32 element count from the start of a tensor's buffer, so every tensor has to be f32 with
+ // a plain element stride and no misaligned start, no operand may sit partially inside a destination,
+@@ -14360,7 +14392,13 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
+     ggml_tensor * dst;
+     const ggml_tensor * src1;
+ 
+-    if (ctx->fused_rms_norm_mode != RMS_NORM_COUNT) {
++    if (ctx->fused_rms_norm_mode == RMS_NORM_SCALE) {
++        GGML_ASSERT(ctx->num_additional_fused_ops == 1);
++        dst = cgraph->nodes[node_idx + 1];
++        // The SCALE factor is a scalar in its op_params, there is no second tensor: the shader never
++        // reads data_b in the scale variant, so src0 stands in for the unused B binding.
++        src1 = src0;
++    } else if (ctx->fused_rms_norm_mode != RMS_NORM_COUNT) {
+         ggml_tensor * mul = cgraph->nodes[node_idx + 1];
+         dst = mul;
+         src1 = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+@@ -14372,6 +14410,11 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
+     const uint32_t num_partials = ctx->do_add_rms_partials ? ggml_vk_rms_num_partials(ctx, dst) : 0;
+     vk_op_binary_push_constants bin = ggml_vk_rms_norm_push_constants(src0, src1, dst, op_params[0], num_partials);
+ 
++    if (ctx->fused_rms_norm_mode == RMS_NORM_SCALE) {
++        // y = scale*x, then y*bin.param2 - the same two float roundings as the two nodes
++        bin.param2 = ggml_get_op_params_f32(dst, 0);
++    }
++
+     if (ctx->fused_rms_norm_mode == RMS_NORM_MUL_ROPE ||
+         ctx->fused_rms_norm_mode == RMS_NORM_MUL_ROPE_VIEW_SET_ROWS) {
+         static constexpr uint32_t max_tensors = 7;
+@@ -14463,7 +14506,7 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
+                 ggml_vk_subbuffer(ctx, buf[6], offset[6]),
+             }, pc, elements);
+     } else {
+-        GGML_ASSERT(ctx->fused_rms_norm_mode == RMS_NORM_MUL || ctx->fused_rms_norm_mode == RMS_NORM_COUNT);
++        GGML_ASSERT(ctx->fused_rms_norm_mode == RMS_NORM_MUL || ctx->fused_rms_norm_mode == RMS_NORM_SCALE || ctx->fused_rms_norm_mode == RMS_NORM_COUNT);
+         ggml_vk_op_f32<vk_op_binary_push_constants>(ctx, subctx, src0, src1, nullptr, nullptr, dst, GGML_OP_RMS_NORM, std::move(bin));
+     }
+ 
+@@ -17923,6 +17966,51 @@ bool ggml_vk_can_fuse_rms_norm_set_rows(ggml_backend_vk_context * ctx, const str
+     return true;
+ }
+ 
++// RMS_NORM + SCALE in one pass: the qwen4/qwen35 gated delta net builds its q and k l2 norms as
++// ggml_rms_norm() followed by ggml_scale() with a scalar factor (build_gdn_l2_norm), so there is no
++// weight tensor to fuse and the RMS_NORM+MUL pattern above never matches. What the pass saves is the
++// norm result: for the model's (128,16,1024) shape that is 8.39 MB written by the norm and read back
++// by the scale, i.e. the 16.78 MB of traffic the fused pass has and the two separate passes don't.
++//
++// ggml_can_fuse() already checked the shape of the pair: two adjacent nodes, the SCALE reading the
++// norm, both the same shape, the norm having no other use and not being an output or a view.
++bool ggml_vk_can_fuse_rms_norm_scale(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
++                                     int node_idx) {
++    if (!ggml_vk_x5_rms_scale_enabled(ctx) || !ggml_can_fuse(cgraph, node_idx, { GGML_OP_RMS_NORM, GGML_OP_SCALE })) {
++        return false;
++    }
++
++    const ggml_tensor * rms  = cgraph->nodes[node_idx];
++    const ggml_tensor * scale = cgraph->nodes[node_idx + 1];
++    const ggml_tensor * x     = rms->src[0];
++
++    // the norm must be the plain one: with a weight (src[1]) the MUL would be dropped
++    if (rms->src[1] != nullptr) {
++        return false;
++    }
++    // f32 only - the folded factor is multiplied in float, and the epilogue is compiled for f32
++    if (x->type != GGML_TYPE_F32 || rms->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32) {
++        return false;
++    }
++    // ggml_scale_bias() puts an addend in param 1; the epilogue only has the factor
++    if (ggml_get_op_params_f32(scale, 1) != 0.0f) {
++        return false;
++    }
++    // an in-place SCALE is a view of the node it consumes: the pass would read and write the same
++    // storage row by row while the norm result it needs is the storage being overwritten
++    if (scale->view_src != nullptr || scale->src[1] != nullptr) {
++        return false;
++    }
++    // rms_norm.comp walks x with its row/channel/sample strides (the model's q_conv and k_conv are
++    // 4D views of the fused qkv projection, so only the elements inside a row are adjacent) and
++    // writes the destination with the contiguous layout formula plus d_offset
++    if (!ggml_is_contiguous_rows(x) || !ggml_is_contiguous(scale)) {
++        return false;
++    }
++
++    return true;
++}
++
+ bool ggml_vk_can_fuse_snake(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+     GGML_UNUSED(ctx);
+     if (!ggml_can_fuse(cgraph, node_idx, snake_pattern)) {
+@@ -18436,6 +18524,14 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 ctx->fused_rms_norm_mode = RMS_NORM_VIEW_SET_ROWS;
+                 fusion_string = "RMS_NORM_VIEW_SET_ROWS";
+                 std::fill_n(op_srcs_fused_elementwise, 3, false);
++            } else if (ggml_vk_can_fuse_rms_norm_scale(ctx, cgraph, i)) {
++                ctx->num_additional_fused_ops = 1;
++                ctx->fused_rms_norm_mode = RMS_NORM_SCALE;
++                fusion_string = "RMS_NORM_SCALE";
++                // as with RMS_NORM_MUL: not elementwise, but one workgroup owns a whole row and reads
++                // it - into registers here - before anything of it is written
++                op_srcs_fused_elementwise[0] = true;
++                op_srcs_fused_elementwise[1] = true;
+             } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL })) {
+                 ctx->num_additional_fused_ops = 1;
+                 ctx->fused_rms_norm_mode = RMS_NORM_MUL;
+@@ -18773,6 +18869,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+     const bool x5_moe_glu_opt = ggml_vk_x5_moe_glu_enabled(ctx->device);
+     // so does the conv chain of a gated delta net: concat, history copy, convolution, silu
+     const bool x5_conv_opt = ggml_vk_x5_conv_enabled(ctx);
++    // and so does the l2 norm of a gated delta net: the rms_norm and the scalar scale reading it,
++    // which ggml_vk_graph_optimize() has to bring together before the fusion check can see them
++    const bool x5_rms_scale_opt = ggml_vk_x5_rms_scale_enabled(ctx);
+ 
+     auto const &is_empty = [](const ggml_tensor * node) -> bool {
+         return node->op == GGML_OP_NONE || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_TRANSPOSE || node->op == GGML_OP_VIEW || node->op == GGML_OP_PERMUTE;
+@@ -18872,6 +18971,28 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+             }
+         };
+ 
++        // RMS_NORM + SCALE: the model puts the l2 norm of q/k and the ggml_scale() reading it right
++        // next to each other (nodes #53/#54 and #56/#57 of a layer graph), but the reordering above
++        // pulls the two norms of a layer into one set and drops their scales into the next one: a scale
++        // fails the "no unmet dependency" test because the norm it reads is in the current set and only
++        // gets marked used when that set is committed. The trace of task 26 measured the pairs 7-8
++        // places apart in the reordered order, which is why they never reach the fusion check adjacent.
++        // Taking the scale right after its norm cannot break a dependency: the use count says the norm
++        // has that one reader, and the nodes the scale jumps over stay in the next set.
++        auto const &pull_rms_norm_scale = [&](int j) {
++            if (!x5_rms_scale_opt || graph->nodes[j]->op != GGML_OP_RMS_NORM ||
++                ggml_node_get_use_count(graph, j) != 1) {
++                return;
++            }
++            for (int k = j + 1; k < std::min(j + 15, graph->n_nodes); ++k) {
++                if (!used[k] && graph->nodes[k]->op == GGML_OP_SCALE && graph->nodes[k]->src[0] == graph->nodes[j]) {
++                    current_set.push_back(k);
++                    used[k] = true;
++                    return;
++                }
++            }
++        };
++
+         auto const &keep_topk_moe_pattern = [&](const std::initializer_list<ggml_op> &pattern) -> bool {
+             if (!match_pattern(pattern, first_unused)) {
+                 return false;
+@@ -19001,6 +19122,10 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+         // First, grab the next unused node.
+         current_set.push_back(first_unused);
+ 
++        // the next unused node may itself be the norm of a pair (the graph order puts the norm and
++        // its scale in the same neighbourhood)
++        pull_rms_norm_scale(first_unused);
++
+         // Loop through the next N nodes. Grab any that don't depend on other nodes that
+         // haven't already been run. Nodes that have already been run have used[i] set
+         // to true. Allow nodes that depend on the previous node if it's a fusion pattern
+@@ -19065,6 +19190,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+             }
+             if (ok) {
+                 current_set.push_back(j);
++                pull_rms_norm_scale(j);
+ 
+                 int rope_idx = j;
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/rms_norm.comp b/ggml/src/ggml-vulkan/vulkan-shaders/rms_norm.comp
+index 89201c5..034d1bd 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/rms_norm.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/rms_norm.comp
+@@ -187,7 +187,15 @@ void rms_norm(uint num_iters) {
+                     if (col >= ncols) {
+                         continue;
+                     }
++#if RMS_NORM_SCALE_FUSION
++                    // The factor of the fused GGML_OP_SCALE node is p.param2. The temporary is on
++                    // purpose: y = scale*x is rounded exactly like the rms_norm node wrote it, and
++                    // y*factor like the scale node reads it. (scale*factor)*x is not equivalent.
++                    const FLOAT_TYPE y = scale * FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + col]));
++                    data_d[d_offset + col] = FLOAT_TO_D(y * FLOAT_TYPE(p.param2));
++#else
+                     data_d[d_offset + col] = FLOAT_TO_D(scale * FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + col])));
++#endif
+                 }
+             }
+ #endif
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/rms_norm_partials.comp b/ggml/src/ggml-vulkan/vulkan-shaders/rms_norm_partials.comp
+index cf7ab21..721bfd3 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/rms_norm_partials.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/rms_norm_partials.comp
+@@ -82,6 +82,13 @@ void main() {
+             data_d[d_offset + col] = D_TYPE(value);
+         }
+     } else {
++#if RMS_NORM_SCALE_FUSION
++        // factor of the fused GGML_OP_SCALE node in p.param2; the temporary keeps the two float
++        // roundings of the two separate nodes (see rms_norm.comp)
++        const FLOAT_TYPE y = scale * FLOAT_TYPE(data_a[a_offset + col]);
++        data_d[d_offset + col] = D_TYPE(y * FLOAT_TYPE(p.param2));
++#else
+         data_d[d_offset + col] = D_TYPE(scale * FLOAT_TYPE(data_a[a_offset + col]));
++#endif
+     }
+ }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 74bf143..a6ad370 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -900,6 +900,8 @@ void process_shaders() {
+         const auto rms_dict = merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"C_TYPE", "float"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD", use_subgroups ? "1" : "0"}});
+         const auto rms_bf16_dict = merge_maps(base_dict, {{"A_TYPE", "uint16_t"}, {"B_TYPE", "float"}, {"C_TYPE", "float"}, {"D_TYPE", "uint16_t"}, {"DATA_A_BF16", "1"}, {"DATA_D_BF16", "1"}, {"USE_SUBGROUP_ADD", use_subgroups ? "1" : "0"}});
+         string_to_spv("rms_norm_f32" + suffix, "rms_norm.comp", rms_dict);
++        // rms_norm with the scalar factor of a following SCALE folded in (RMS_NORM_SCALE fusion)
++        string_to_spv("rms_norm_scale_f32" + suffix, "rms_norm.comp", merge_maps(rms_dict, {{"RMS_NORM_SCALE_FUSION", "1"}}));
+         string_to_spv("rms_norm_bf16" + suffix, "rms_norm.comp", rms_bf16_dict);
+         string_to_spv("rms_norm_mul_add_f32" + suffix, "rms_norm.comp", merge_maps(rms_dict, {{"RMS_NORM_ADD_FUSION", "1"}}));
+         string_to_spv("rms_norm_mul_add_bf16_f32" + suffix, "rms_norm.comp", merge_maps(rms_bf16_dict, {{"RMS_NORM_ADD_FUSION", "1"}}));
+@@ -915,6 +917,7 @@ void process_shaders() {
+     }
+     string_to_spv("rms_norm_mul_add_partials_f32", "rms_norm_partials.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"RMS_NORM_ADD_FUSION", "1"}}));
+     string_to_spv("rms_norm_partials_f32", "rms_norm_partials.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
++    string_to_spv("rms_norm_scale_partials_f32", "rms_norm_partials.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"RMS_NORM_SCALE_FUSION", "1"}}));
+     string_to_spv("rms_norm_back_f32", "rms_norm_back.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
+     string_to_spv("l2_norm_f32", "l2_norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
+ 
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 94855f9..00f0809 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -4225,6 +4225,60 @@ struct test_rms_norm : public test_case {
+     }
+ };
+ 
++// GGML_OP_RMS_NORM + GGML_OP_SCALE (scalar factor) - the l2 norm of a gated delta net
++// (build_gdn_l2_norm). The Vulkan backend folds the pair into one rms_norm_scale pass; with the
++// fusion off the two nodes run one after the other, and both ways have to give the CPU numbers.
++// with_add puts an ADD in front of the norm, which is what makes the Vulkan backend compute the row
++// sums in a separate partials pass - the fused shader then reads those partials.
++struct test_rms_norm_scale_fusion : public test_case {
++    const std::array<int64_t, 4> ne;
++    const float eps;
++    const float scale;
++    const bool  with_add;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "RMS_NORM_SCALE_FUSION";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    std::string vars() override {
++        return VARS_TO_STR4(ne, eps, scale, with_add);
++    }
++
++    test_rms_norm_scale_fusion(std::array<int64_t, 4> ne = {128, 16, 4, 1}, float eps = 1e-6f,
++                               float scale = 0.125f, bool with_add = false)
++        : ne(ne), eps(eps), scale(scale), with_add(with_add) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
++        ggml_set_name(a, "a");
++
++        ggml_tensor * x = a;
++        if (with_add) {
++            ggml_tensor * b = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
++            ggml_set_name(b, "b");
++            x = ggml_add(ctx, a, b);
++            ggml_set_name(x, "add_result");
++        }
++
++        ggml_tensor * norm = ggml_rms_norm(ctx, x, eps);
++        ggml_set_name(norm, "norm");
++
++        ggml_tensor * out = ggml_scale(ctx, norm, scale);
++        ggml_set_name(out, "out");
++
++        return out;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
++            init_tensor_uniform(t, -10.f, 10.f);
++        }
++    }
++};
++
+ // GGML_OP_RMS_NORM_BACK
+ struct test_rms_norm_back : public test_case {
+     const ggml_type type;
+@@ -14519,6 +14573,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, {n, 3, 2, 1}, 1e-6f, false, false, false, false, 1));
+     }
+ 
++    // the gated delta net l2 norm (build_gdn_l2_norm): rms_norm of a 128 wide q/k row, then ggml_scale
++    // with the scalar 1/sqrt(128). The Vulkan backend runs the pair in one rms_norm_scale pass, so the
++    // widths cover a block size and a non multiple, and one case puts an ADD in front of the norm: the
++    // row sums then come from the partials buffer and the fused pass reads them.
++    test_cases.emplace_back(new test_rms_norm_scale_fusion(std::array<int64_t, 4>{ 128, 16, 4, 1 }));
++    test_cases.emplace_back(new test_rms_norm_scale_fusion(std::array<int64_t, 4>{ 100,  3, 2, 1 }));
++    test_cases.emplace_back(new test_rms_norm_scale_fusion(std::array<int64_t, 4>{ 4096, 1, 1, 1 }, 1e-6f, 0.08838834764831845f, true));
++    test_cases.emplace_back(new test_rms_norm_scale_fusion(std::array<int64_t, 4>{ 128,  1, 1, 1 }, 1e-6f, 0.08838834764831845f, true));
++    test_cases.emplace_back(new test_rms_norm_scale_fusion(std::array<int64_t, 4>{ 128, 16, 1, 1 }, 1e-6f, 0.08838834764831845f));
++
+     // BF16 x with F32 weights, n > 1 because the NMSE of a single BF16 output is too noisy
+     // the widths cover every CUDA block size, with and without 4-value loads
+     for (uint32_t n : {127, 128, 512, 1024, 2048, 2816, 4096, 8192, 16385}) {
+@@ -17942,6 +18006,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     test_cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_F32, {515, 3328, 1, 1}, {4, 3328, 1, 1}, true));  // prefill
+     test_cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_F32, {4,   3328, 1, 1}, {4, 3328, 1, 1}, true));  // generate
+ 
++    // qwen4exp gated delta net l2 norm: rms_norm of a 128 wide q/k row followed by ggml_scale with a
++    // scalar factor. The (128,16,1024) shape is the one the prompt graph of the served model emits,
++    // the last one puts an ADD in front of the norm so the row sums go through the partials pass.
++    test_cases.emplace_back(new test_rms_norm_scale_fusion(std::array<int64_t, 4>{128, 16, 1024, 1}));  // pp of 1024 tokens
++    test_cases.emplace_back(new test_rms_norm_scale_fusion(std::array<int64_t, 4>{128, 16, 1, 1}));      // generate
++    test_cases.emplace_back(new test_rms_norm_scale_fusion(std::array<int64_t, 4>{100,  3, 2, 1}));      // not a block-size multiple
++    test_cases.emplace_back(new test_rms_norm_scale_fusion(std::array<int64_t, 4>{4096, 1, 1, 1}, 1e-6f, 0.125f, true)); // ADD + partials
++
+     // qwen4exp gated delta net, conv + silu with no bias: the x5_conv tile is 64 channels x 64
+     // tokens, so these cover a full tile grid, one exact tile, a rounded up token group, two
+     // sequences, and a channel count the tile does not take (the generic ssm_conv tile).
+-- 
+2.53.0
+

@@ -1,0 +1,577 @@
+From 0f272e0920214d2a3820506d389270bdbe67d174 Mon Sep 17 00:00:00 2001
+From: Motore X5 <motore@localhost>
+Date: Fri, 11 Dec 2026 08:55:01 +0100
+Subject: [PATCH 12/12] vulkan: x5_moe, expert tile for prompt processing, one
+ subgroup per workgroup (written by qwen3.8-flash-next)
+
+IQ3_S and IQ3_XXS gate/up (fused swiglu, f16 staged activations) and down. Output bit-identical to v0.5 on 35997 positions of Qwen4-35B-A3B IQ3_S. GGML_VK_DISABLE_X5_MOE_PP=1 turns it off.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_012WoSGFVWKXvcWMbynxQhJn
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |   4 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 110 ++++++-
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   5 +
+ .../ggml-vulkan/vulkan-shaders/x5_moe.comp    | 296 ++++++++++++++++++
+ tests/test-backend-ops.cpp                    |  15 +
+ 5 files changed, 426 insertions(+), 4 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/x5_moe.comp
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 1219b0a..fde6ddc 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1068,6 +1068,10 @@ struct vk_device_struct {
+     vk_pipeline pipeline_x5_fa_rows;
+     vk_pipeline pipeline_x5_mm_id[GGML_TYPE_COUNT];
+     vk_pipeline pipeline_x5_mm_id_glu[GGML_TYPE_COUNT];
++    // MUL_MAT_ID tile of prompt processing (x5_moe.comp): one subgroup per workgroup; the GLU variant
++    // multiplies gate and up and folds the swiglu, reading the activations staged in f16
++    vk_pipeline pipeline_x5_moe[GGML_TYPE_COUNT];
++    vk_pipeline pipeline_x5_moe_glu[GGML_TYPE_COUNT];
+     vk_pipeline pipeline_x5_hc_norm;
+     vk_pipeline pipeline_x5_hc_post;
+     vk_pipeline pipeline_x5_hc_down;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index cb99459..3d4dfe5 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -613,6 +613,9 @@ struct vk_iq_grids {
+     uint64_t iq2s[1024];
+     uint32_t iq3xxs[256];
+     uint32_t iq3s[512];
++    // the same two grids as four f16 values each, for the shaders that or the signs into them (x5_moe.comp)
++    uint64_t iq3s_f16[512];
++    uint64_t iq3xxs_f16[256];
+ };
+ static_assert(offsetof(vk_iq_grids, iq1s_gpu) == 4096);
+ static_assert(offsetof(vk_iq_grids, iq2xxs)   == 12288);
+@@ -620,6 +623,8 @@ static_assert(offsetof(vk_iq_grids, iq2xs)    == 14336);
+ static_assert(offsetof(vk_iq_grids, iq2s)     == 18432);
+ static_assert(offsetof(vk_iq_grids, iq3xxs)   == 26624);
+ static_assert(offsetof(vk_iq_grids, iq3s)     == 27648);
++static_assert(offsetof(vk_iq_grids, iq3s_f16)   == 29696);
++static_assert(offsetof(vk_iq_grids, iq3xxs_f16) == 33792);
+ 
+ static void ggml_vk_init_iq_grids(vk_device & device) {
+     auto grids = std::make_unique<vk_iq_grids>(); // zero-initialized
+@@ -638,6 +643,20 @@ static void ggml_vk_init_iq_grids(vk_device & device) {
+     memcpy(grids->iq3xxs, iq3xxs_grid, sizeof(grids->iq3xxs));
+     memcpy(grids->iq3s,   iq3s_grid,   sizeof(grids->iq3s));
+ 
++    // the four values of each entry as f16, they are all positive
++    for (int i = 0; i < 512; ++i) {
++        const uint8_t * g = (const uint8_t *) &iq3s_grid[i];
++        for (int j = 0; j < 4; ++j) {
++            grids->iq3s_f16[i] |= (uint64_t) ggml_fp32_to_fp16((float) g[j]) << (16 * j);
++        }
++    }
++    for (int i = 0; i < 256; ++i) {
++        const uint8_t * g = (const uint8_t *) &iq3xxs_grid[i];
++        for (int j = 0; j < 4; ++j) {
++            grids->iq3xxs_f16[i] |= (uint64_t) ggml_fp32_to_fp16((float) g[j]) << (16 * j);
++        }
++    }
++
+     device->iq_grid_buf = ggml_vk_create_buffer_device(device, sizeof(vk_iq_grids));
+     ggml_vk_buffer_write(device->iq_grid_buf, 0, grids.get(), sizeof(vk_iq_grids));
+ }
+@@ -4598,6 +4617,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                 X5_MM_ID_GLU_CREATE(GGML_TYPE_IQ1_M, iq1_m)
+ #undef X5_MM_ID_GLU_CREATE
+             }
++
++            // prompt processing over many tokens per expert, one subgroup per workgroup, see x5_moe.comp
++#define X5_MOE_CREATE(TYPE, TSTR) \
++            ggml_vk_create_pipeline(device, device->pipeline_x5_moe[TYPE], "x5_moe_" #TSTR, x5_moe_##TSTR##_cm1_len, x5_moe_##TSTR##_cm1_data, "main", 6, sizeof(vk_x5_mat_mat_id_push_constants), { 64, 32, 1 }, {}, 1, false, true, 64); \
++            ggml_vk_create_pipeline(device, device->pipeline_x5_moe_glu[TYPE], "x5_moe_glu_" #TSTR, x5_moe_glu_##TSTR##_cm1_len, x5_moe_glu_##TSTR##_cm1_data, "main", 6, sizeof(vk_x5_mat_mat_id_push_constants), { 32, 64, 1 }, {}, 1, false, true, 64);
++            X5_MOE_CREATE(GGML_TYPE_IQ3_S, iq3_s)
++            X5_MOE_CREATE(GGML_TYPE_IQ3_XXS, iq3_xxs)
++#undef X5_MOE_CREATE
+         }
+     }
+ 
+@@ -7916,6 +7943,40 @@ static vk_pipeline ggml_vk_x5_mm_id_pipeline(const ggml_backend_vk_context * cct
+     return pipeline;
+ }
+ 
++// x5_moe pipeline for MUL_MAT_ID over many tokens in prompt processing (see x5_moe.comp), or nullptr
++// to keep the x5_mm_id tile. It only takes nodes the x5_mm_id tile already accepted; it reads the A
++// rows of an expert packed one after the other, so src0 must be contiguous, and with a fused GLU it
++// takes the activations as f16 staged by x5_b_f16.comp.
++static vk_pipeline ggml_vk_x5_moe_pipeline(const ggml_backend_vk_context * ctx, const ggml_tensor * src0,
++                                           const ggml_tensor * src1, const ggml_tensor * glu,
++                                           const vk_pipeline x5_pipeline) {
++    static const bool disabled = getenv("GGML_VK_DISABLE_X5_MOE_PP") != nullptr;
++    if (disabled || x5_pipeline == nullptr || src0->ne[0] % 512 != 0 || !ggml_is_contiguous(src0)) {
++        return nullptr;
++    }
++
++    vk_pipeline pipeline = glu != nullptr ? ctx->device->pipeline_x5_moe_glu[src0->type]
++                                          : ctx->device->pipeline_x5_moe[src0->type];
++    if (pipeline == nullptr || src0->ne[1] % pipeline->wg_denoms[0] != 0) {
++        return nullptr;
++    }
++
++    if (glu != nullptr) {
++        // x5_b_f16.comp converts one column per workgroup, laid out one after the other
++        if (ctx->device->pipeline_x5_b_f16 == nullptr || !ggml_is_contiguous(src1)) {
++            return nullptr;
++        }
++        const uint64_t cols = src1->ne[1] * src1->ne[2] * src1->ne[3];
++        const uint64_t y_sz = (src0->ne[0] + 64) * cols * sizeof(ggml_fp16_t);
++        if (y_sz > ctx->device->properties.limits.maxStorageBufferRange ||
++            cols > ctx->device->properties.limits.maxComputeWorkGroupCount[1]) {
++            return nullptr;
++        }
++    }
++
++    return pipeline;
++}
++
+ // gate and up of one MoE expert slot and the GLU over their results, see X5_GLU in mul_mm.comp
+ static constexpr std::initializer_list<ggml_op> x5_moe_glu_pattern { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
+ 
+@@ -9596,6 +9657,17 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context&
+         GGML_ASSERT(pipeline != nullptr);
+     }
+ 
++    // prompt processing: the x5_moe tile decodes 32 weights of K per step, and with a fused GLU it
++    // folds the swiglu and reads the activations staged in f16 (see x5_moe.comp). Chosen before bn,
++    // which sizes the row map.
++    const vk_pipeline x5_moe = ggml_vk_x5_moe_pipeline(ctx, src0, src1, glu, x5_pipeline);
++    if (x5_moe != nullptr) {
++        pipeline = x5_moe;
++    }
++    const bool moe_b_f16 = x5_moe != nullptr && glu != nullptr;
++    const uint64_t moe_stride_b = ne00 + 64;  // values per column of B, 64 f16 of padding
++    const uint64_t moe_y_sz = moe_stride_b * ne11 * ne12 * ne13 * sizeof(ggml_fp16_t);
++
+     const uint32_t bn = pipeline->wg_denoms[1];
+     const uint64_t max_tiles = ggml_vk_mul_mat_id_max_tiles(n_as, nei0 * nei1, bn);
+     const uint64_t row_ids_offset = 1 + 2 * max_tiles;
+@@ -9669,6 +9741,10 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context&
+             ctx->prealloc_size_y = y_sz;
+             ggml_vk_preallocate_buffers(ctx, subctx);
+         }
++        if (moe_b_f16 && ctx->prealloc_size_y < moe_y_sz) {
++            ctx->prealloc_size_y = moe_y_sz;
++            ggml_vk_preallocate_buffers(ctx, subctx);
++        }
+         if (ctx->prealloc_size_split_k < expert_data_size) {
+             ctx->prealloc_size_split_k = expert_data_size;
+             ggml_vk_preallocate_buffers(ctx, subctx);
+@@ -9685,6 +9761,9 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context&
+         if (quantize_y) {
+             ggml_pipeline_request_descriptor_sets(ctx, to_q8_1, 1);
+         }
++        if (moe_b_f16) {
++            ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_x5_b_f16, 1);
++        }
+         ggml_pipeline_request_descriptor_sets(ctx, count_experts, 1);
+     }
+ 
+@@ -9719,6 +9798,10 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context&
+     } else if (quantize_y) {
+         d_Y = ctx->prealloc_y;
+         GGML_ASSERT(d_Y->size >= CEIL_DIV(y_sz, 144) * 144);
++    } else if (moe_b_f16) {
++        d_Y = ctx->prealloc_y;
++        y_buf_offset = 0;
++        GGML_ASSERT(d_Y->size >= moe_y_sz);
+     } else {
+         d_Y = d_Qy;
+         y_buf_offset = qy_buf_offset;
+@@ -9804,14 +9887,33 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context&
+             ctx->prealloc_y_last_k_padded = false;
+         }
+     }
++    if (moe_b_f16) {
++        // the activations of the fused GLU tile as f16 columns with a padded stride, see x5_b_f16.comp
++        vk_pipeline conv = ctx->device->pipeline_x5_b_f16;
++        if (ctx->prealloc_y_last_pipeline_used != conv.get() ||
++            ctx->prealloc_y_last_tensor_used != src1 ||
++            ctx->prealloc_y_last_k_padded) {
++            if (ctx->prealloc_y_need_sync) {
++                ggml_vk_sync_buffers(ctx, subctx);
++            }
++            const vk_x5_b_f16_push_constants pc = { (uint32_t) ne10, (uint32_t)(ne11 * ne12 * ne13),
++                                                   (uint32_t) ne10, (uint32_t) moe_stride_b };
++            ggml_vk_dispatch_pipeline(ctx, subctx, conv,
++                { vk_subbuffer{ d_Qy, qy_buf_offset, ggml_nbytes(src1) }, vk_subbuffer{ d_Y, 0, moe_y_sz } },
++                pc, { (uint32_t)(ne10 / 8), (uint32_t)(ne11 * ne12 * ne13), 1 });
++            ctx->prealloc_y_last_pipeline_used = conv.get();
++            ctx->prealloc_y_last_tensor_used = src1;
++            ctx->prealloc_y_last_k_padded = false;
++        }
++    }
+     ggml_vk_sync_buffers(ctx, subctx);
+ 
+     const uint64_t x_range = qx_needs_dequant ? x_sz : ggml_nbytes(src0);
+-    const uint64_t y_range = (qy_needs_dequant || quantize_y) ? y_sz : ggml_nbytes(src1);
++    const uint64_t y_range = moe_b_f16 ? moe_y_sz : (qy_needs_dequant || quantize_y) ? y_sz : ggml_nbytes(src1);
+ 
+     uint32_t stride_batch_x = qx_needs_dequant ? ne00*ne01 : ggml_vk_batch_stride(src0);
+-    uint32_t stride_b_y = y_needs_k_padding ? y_staged_row_stride : ne10;
+-    uint32_t stride_batch_y = y_needs_k_padding ? y_staged_row_stride * ne11 : ((qy_needs_dequant || quantize_y) ? ne10*ne11 : ggml_vk_batch_stride(src1));
++    uint32_t stride_b_y = moe_b_f16 ? (uint32_t) moe_stride_b : y_needs_k_padding ? y_staged_row_stride : ne10;
++    uint32_t stride_batch_y = moe_b_f16 ? (uint32_t)(moe_stride_b * ne11) : y_needs_k_padding ? y_staged_row_stride * ne11 : ((qy_needs_dequant || quantize_y) ? ne10*ne11 : ggml_vk_batch_stride(src1));
+ 
+     if (!ggml_vk_dim01_contiguous(src0) && !qx_needs_dequant) {
+         stride_batch_x = src0->nb[0] / ggml_type_size(src0->type);
+@@ -9837,7 +9939,7 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context&
+     if (x_non_contig || qx_needs_dequant) {
+         ctx->prealloc_x_need_sync = true;
+     }
+-    if (y_needs_reformat || quantize_y) {
++    if (y_needs_reformat || quantize_y || moe_b_f16) {
+         ctx->prealloc_y_need_sync = true;
+     }
+     ctx->prealloc_split_k_need_sync = true;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 8d48ef9..4ab4150 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1161,6 +1161,11 @@ void process_shaders() {
+         string_to_spv("x5_mm_" + t + "_f32", "x5_mm.comp", {{"X5_A_" + to_uppercase(t), "1"}, {"X5_B_F32", "1"}}, true, true);
+     }
+     string_to_spv("x5_b_f16", "x5_b_f16.comp", {});
++    // experts with many tokens in prompt processing, see ggml_vk_mul_mat_id_q_f16()
++    for (const std::string& t : { "iq3_s", "iq3_xxs" }) {
++        string_to_spv("x5_moe_" + t, "x5_moe.comp", {{"DATA_A_" + to_uppercase(t), "1"}}, true, true);
++        string_to_spv("x5_moe_glu_" + t, "x5_moe.comp", {{"DATA_A_" + to_uppercase(t), "1"}, {"X5_GLU", "1"}}, true, true);
++    }
+ #endif
+     string_to_spv("cumsum_f32", "cumsum.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
+     string_to_spv("cumsum_multipass1_f32", "cumsum_multipass1.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/x5_moe.comp b/ggml/src/ggml-vulkan/vulkan-shaders/x5_moe.comp
+new file mode 100644
+index 0000000..135bb50
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/x5_moe.comp
+@@ -0,0 +1,296 @@
++#version 450
++
++// Motore X5: MUL_MAT_ID with many tokens per expert (prompt processing of qwen4exp), tuned for RDNA3.
++//
++//   X5_GLU:  D = swiglu(gate * B, up * B)     A = gate, A2 = up, B is f16 (see x5_b_f16.comp)
++//   else:    D = w * (A * B)                  w only when p.x5_scale != 0, B is f32
++//
++// One workgroup is one subgroup of 64 invocations, so the barriers are free. It multiplies 64 rows
++// (32 of gate and 32 of up, or 64 of A, one per invocation) by one tile of up to BN tokens of an
++// expert. The tiles come from count_experts.comp (RowMap). K advances 32 weights at a time, and the
++// raw data of the next step is loaded before the products of the current one, so that the memory
++// latency is paid once.
++
++#extension GL_EXT_control_flow_attributes : enable
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
++#extension GL_EXT_shader_16bit_storage : require
++#extension GL_KHR_memory_scope_semantics : enable
++#extension GL_KHR_cooperative_matrix : require
++#extension GL_KHR_shader_subgroup_basic : require
++
++layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++
++// vk_x5_mat_mat_id_push_constants
++layout(push_constant) uniform parameter
++{
++    uint M;
++    uint N;
++    uint K;
++    uint stride_a;
++    uint stride_b;
++    uint stride_d;
++
++    uint batch_stride_a;
++    uint batch_stride_b;
++    uint batch_stride_d;
++
++    uint nei0;
++    uint nei1;
++    uint nbi1;
++    uint ne11;
++    uint n_experts;
++    uint row_ids_offset;
++    uint x5_scale;
++} p;
++
++layout(binding = 0, std430) readonly  buffer A  { uint  data_a[]; };
++#ifdef X5_GLU
++layout(binding = 1, std430) readonly  buffer B  { uint  data_b[]; };    // two f16 each
++#else
++layout(binding = 1, std430) readonly  buffer B  { vec4  data_b[]; };
++#endif
++layout(binding = 2, std430) writeonly buffer D  { float data_d[]; };
++// binding 3 is ids, only count_experts reads it
++layout(binding = 4, std430) readonly  buffer RowMap { uint data_row_map[]; };
++#ifdef X5_GLU
++layout(binding = 5, std430) readonly  buffer A2 { uint  data_a2[]; };
++#else
++layout(binding = 5, std430) readonly  buffer W  { float data_w[]; };
++#endif
++layout(binding = 12, std430) readonly buffer IQGrid { uvec2 iq_grid[]; };
++
++#ifdef X5_GLU
++const uint BN = 64;   // columns per tile, must match wg_denoms[1]
++const uint NM = 2;    // matrices
++#else
++const uint BN = 32;
++const uint NM = 1;
++#endif
++const uint RM = 64 / NM;        // rows per workgroup, must match wg_denoms[0]
++const uint NR = 4;              // coopmats of 16 rows
++const uint NC = BN / 16;        // coopmats of 16 columns
++const uint SW = 9;              // uvec2 between two rows in shared memory: 64 B of f16 + 8, no LDS bank conflicts
++
++// positive f16 grids at the end of vk_iq_grids (the C++ side asserts these offsets), 8 bytes per entry
++#define X5_IQ3S_F16_GRID_OFFSET   29696
++#define X5_IQ3XXS_F16_GRID_OFFSET 33792
++
++// raw dwords of one block: two blocks start on a dword boundary and take PAIR dwords, the odd one
++// starts in the middle of dword ODD
++#if defined(DATA_A_IQ3_S)
++const uint BLKW = 28;
++const uint PAIR = 55;
++const uint ODD  = 27;
++const uint GRID0 = X5_IQ3S_F16_GRID_OFFSET / 8;
++#elif defined(DATA_A_IQ3_XXS)
++const uint BLKW = 25;
++const uint PAIR = 49;
++const uint ODD  = 24;
++const uint GRID0 = X5_IQ3XXS_F16_GRID_OFFSET / 8;
++#endif
++
++#define CM_A   coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
++#define CM_B   coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
++#define CM_ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
++
++// f16 pairs; after the K loop ash is reused as the staging area of D, NM matrices of 16x16 f32
++shared uvec2 ash[64 * SW];
++shared uvec2 bsh[BN * SW];
++
++// dword i of the data that follows the f16 scale of a block
++uint word(const uint w[BLKW], const uint i, const bool odd) {
++    return odd ? w[i + 1] : ((w[i] >> 16) | (w[i + 1] << 16));
++}
++
++#ifdef DATA_A_IQ3_XXS
++// ksigns_iq2xs: 7 sign bits, the 8th one being the parity of the other 7
++uint ksigns(const uint c) {
++    return c | ((bitCount(c) & 1u) << 7);
++}
++#endif
++
++// decodes 16 weights, the half step hs (0..15) of a block, into ash[dst .. dst + 3]
++void decode16(const uint dst, const uint w[BLKW], const uint hs, const bool odd) {
++    const uint  q4 = word(w, hs, odd);
++    const float d  = unpackHalf2x16(odd ? w[0] >> 16 : w[0]).x;
++#if defined(DATA_A_IQ3_S)
++    const uint qh = word(w, 16 + (hs >> 3), odd) >> (4 * (hs & 7));
++    const uint sg = word(w, 18 + (hs >> 1), odd) >> (16 * (hs & 1));
++    const uint sc = bitfieldExtract(word(w, 26, odd), int(4 * (hs >> 1)), 4);
++    const float db = d * float(1 + 2 * sc);
++#elif defined(DATA_A_IQ3_XXS)
++    // one dword every 32 weights: bits 28-31 the scale, then four 7 bit sign codes, one every 8 weights
++    const uint qe = word(w, 16 + (hs >> 1), odd);
++    const float db = d * (0.5f + float(bitfieldExtract(qe, 28, 4))) * 0.5f;
++    // the half step uses the codes 2 * (hs & 1) and 2 * (hs & 1) + 1, 8 signs each
++    const uint c0 = 2u * (hs & 1u);
++    const uint sg = ksigns((qe >> (7 * c0)) & 0x7fu) | (ksigns((qe >> (7 * (c0 + 1u))) & 0x7fu) << 8);
++#endif
++    // the grid values are positive f16, so the signs are or-ed in at bits 15 and 31
++    const u16vec2 sg2 = u16vec2(uint16_t(sg));
++    [[unroll]] for (uint j = 0; j < 4; j++) {
++        uint gi = bitfieldExtract(q4, int(8 * j), 8);
++#if defined(DATA_A_IQ3_S)
++        gi |= (qh << (8 - j)) & 0x100;
++#endif
++        const uvec2 g = iq_grid[GRID0 + gi];
++        // bit 4j + i of sg is the sign of weight 4j + i: shifted to the top bit of its f16
++        const uint s0 = pack32(sg2 << u16vec2(15 - 4 * j, 14 - 4 * j));
++        const uint s1 = pack32(sg2 << u16vec2(13 - 4 * j, 12 - 4 * j));
++        const uvec2 v = uvec2((s0 & 0x80008000u) | g.x, (s1 & 0x80008000u) | g.y);
++        // multiplied in float: one rounding to f16, the same value as the reference dequantization (measured, no cost)
++        ash[dst + j] = uvec2(packFloat2x16(f16vec2(vec2(unpackFloat2x16(v.x)) * db)),
++                             packFloat2x16(f16vec2(vec2(unpackFloat2x16(v.y)) * db)));
++    }
++}
++
++void main() {
++    const uint t = gl_LocalInvocationIndex;
++
++    const uint tile = gl_WorkGroupID.y + gl_WorkGroupID.z * gl_NumWorkGroups.y;
++    if (tile >= data_row_map[0]) {
++        return;
++    }
++    const uint expert = data_row_map[1 + 2 * tile];
++    const uint n      = data_row_map[2 + 2 * tile];          // valid columns
++    const uint ncols  = (n + 15) >> 4;                       // coopmat columns in use
++    const uint row_id = p.row_ids_offset + tile * BN;        // (token << 16) | slot of each column
++    const uint ir     = gl_WorkGroupID.x;
++
++    // A: first dword of the row of this invocation
++    const uint tm    = t / RM;                               // 0 gate / A, 1 up
++    const uint rowdw = p.K / 512 * PAIR;
++    const uint abase = (expert * p.M + ir * RM + t % RM) * rowdw;
++
++#ifdef X5_GLU
++    const uint bcol = t;                                     // one column per invocation
++#else
++    const uint bcol  = t >> 1;                               // two invocations per column, 16 values each
++    const uint bpart = t & 1;
++#endif
++    const bool bvalid = bcol < n;
++    uint bbase = 0;                                          // in elements of data_b
++    if (bvalid) {
++        const uint id = data_row_map[row_id + bcol];
++        const uint e  = (id >> 16) * p.batch_stride_b + ((id & 0xffffu) % p.ne11) * p.stride_b;
++#ifdef X5_GLU
++        bbase = e / 2;
++#else
++        bbase = e / 4;
++#endif
++    }
++
++    uint cur[BLKW], nxt[BLKW];
++#ifdef X5_GLU
++    // lanes 0..31 read the gate, 32..63 the up: one branch around each group of loads, not one per dword
++#define LOAD_A_WORDS(dstw, blk, j0, j1) { \
++        const uint o = abase + ((blk) >> 1) * PAIR + ((blk) & 1) * ODD; \
++        if (tm == 0) { [[unroll]] for (uint j = j0; j < j1; j++) { dstw[j] = data_a[o + j]; } } \
++        else         { [[unroll]] for (uint j = j0; j < j1; j++) { dstw[j] = data_a2[o + j]; } } }
++#else
++#define LOAD_A_WORDS(dstw, blk, j0, j1) { \
++        const uint o = abase + ((blk) >> 1) * PAIR + ((blk) & 1) * ODD; \
++        [[unroll]] for (uint j = j0; j < j1; j++) { dstw[j] = data_a[o + j]; } }
++#endif
++
++    // 32 weights of K per step
++#ifdef X5_GLU
++    uint rb[16];
++#define LOAD_B(k32) if (bvalid) { [[unroll]] for (uint q = 0; q < 16; q++) { rb[q] = data_b[bbase + (k32) * 16 + q]; } }
++#else
++    vec4 rb[4];
++#define LOAD_B(k32) if (bvalid) { [[unroll]] for (uint q = 0; q < 4; q++) { rb[q] = data_b[bbase + (k32) * 8 + bpart * 4 + q]; } }
++#endif
++
++    CM_ACC acc[NR * NC];
++    [[unroll]] for (uint i = 0; i < NR * NC; i++) {
++        acc[i] = CM_ACC(0.0f);
++    }
++
++    const uint nblk = p.K / 256;
++
++    LOAD_A_WORDS(cur, 0, 0, BLKW)
++    LOAD_B(0)
++
++    [[dont_unroll]] for (uint blk = 0; blk < nblk; blk++) {
++        const bool odd = (blk & 1) != 0;
++
++        [[unroll]] for (uint s = 0; s < 8; s++) {
++            // the data loaded during the previous step goes to shared memory
++            decode16(t * SW,     cur, 2 * s,     odd);
++            decode16(t * SW + 4, cur, 2 * s + 1, odd);
++            if (bvalid) {
++#ifdef X5_GLU
++                [[unroll]] for (uint q = 0; q < 8; q++) {
++                    bsh[bcol * SW + q] = uvec2(rb[2 * q], rb[2 * q + 1]);
++                }
++#else
++                [[unroll]] for (uint q = 0; q < 4; q++) {
++                    bsh[bcol * SW + bpart * 4 + q] = uvec2(packFloat2x16(f16vec2(rb[q].xy)), packFloat2x16(f16vec2(rb[q].zw)));
++                }
++#endif
++            }
++            barrier();
++
++            // the raw data of the next step, and 8 dwords of the next block, start loading now
++            if (s < 7 || blk + 1 < nblk) {
++                LOAD_B(blk * 8 + s + 1)
++            }
++            if (s >= 4 && blk + 1 < nblk) {
++                const uint j0 = min((s - 4) * 8, BLKW);
++                const uint j1 = min(j0 + 8, BLKW);
++                LOAD_A_WORDS(nxt, blk + 1, j0, j1)
++            }
++
++            [[unroll]] for (uint h = 0; h < 2; h++) {
++                CM_A a[NR];
++                [[unroll]] for (uint r = 0; r < NR; r++) {
++                    coopMatLoad(a[r], ash, r * 16 * SW + h * 4, SW, gl_CooperativeMatrixLayoutRowMajor);
++                }
++                [[unroll]] for (uint c = 0; c < NC; c++) {
++                    if (c < ncols) {
++                        CM_B b;
++                        coopMatLoad(b, bsh, c * 16 * SW + h * 4, SW, gl_CooperativeMatrixLayoutColumnMajor);
++                        [[unroll]] for (uint r = 0; r < NR; r++) {
++                            acc[r * NC + c] = coopMatMulAdd(a[r], b, acc[r * NC + c]);
++                        }
++                    }
++                }
++            }
++            barrier();
++        }
++        cur = nxt;
++    }
++
++    [[unroll]] for (uint r = 0; r < RM / 16; r++) {
++        [[unroll]] for (uint c = 0; c < NC; c++) {
++            if (c < ncols) {
++                [[unroll]] for (uint m = 0; m < NM; m++) {
++                    coopMatStore(acc[(m * (RM / 16) + r) * NC + c], ash, m * 128, 8, gl_CooperativeMatrixLayoutColumnMajor);
++                }
++                barrier();
++                // 4 columns of one row each
++                [[unroll]] for (uint i = 0; i < 4; i++) {
++                    const uint e   = i * 64 + t;
++                    const uint col = c * 16 + (e >> 4);
++                    if (col < n) {
++                        const uint  id   = data_row_map[row_id + col];
++                        const uint  tok  = id >> 16;
++                        const uint  slot = id & 0xffffu;
++                        const float g    = uintBitsToFloat(ash[e >> 1][e & 1]);
++#ifdef X5_GLU
++                        // same formula as swiglu.comp
++                        const float v = g / (1.0f + exp(-g)) * uintBitsToFloat(ash[128 + (e >> 1)][e & 1]);
++#else
++                        const float v = p.x5_scale != 0 ? g * data_w[tok * p.nei0 + slot] : g;
++#endif
++                        data_d[tok * p.batch_stride_d + slot * p.stride_d + ir * RM + r * 16 + (e & 15)] = v;
++                    }
++                }
++                barrier();
++            }
++        }
++    }
++}
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index aecc1b7..d39f079 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -13439,6 +13439,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_x5_moe_glu(GGML_TYPE_IQ3_S, GGML_TYPE_F32, 256, 8, true, 512,   33, 2048));
+     test_cases.emplace_back(new test_x5_moe_glu(GGML_TYPE_IQ3_S, GGML_TYPE_F32,  16, 8, true, 512,   64, 2048, true));
+ 
++    // the x5_moe tile of prompt processing (x5_moe.comp): K a multiple of 512, 32 tokens per tile for
++    // the down multiply and 64 for the gate/up one, expert tiles partly filled
++    for (ggml_type type : {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS}) {
++        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 8, false,  512,  65,  512));
++        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 8, true,  2048,  33, 2048));
++        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 8, false, 2048, 100,  512, 0, false, true));
++        test_cases.emplace_back(new test_mul_mat_id_fusion(type, GGML_TYPE_F32, 16, 8, false, 2048, 100, 512, 1, true));
++        test_cases.emplace_back(new test_x5_moe_glu(type, GGML_TYPE_F32, 16, 8, true, 512,  65,  512));
++        test_cases.emplace_back(new test_x5_moe_glu(type, GGML_TYPE_F32, 16, 8, true, 512, 100, 2048, true));
++        test_cases.emplace_back(new test_x5_moe_glu(type, GGML_TYPE_F32, 16, 4, true, 512,  33,  512));
++        // many experts, almost every expert tile is a partial one
++        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 256, 8, false, 512, 100, 512));
++        test_cases.emplace_back(new test_x5_moe_glu(type, GGML_TYPE_F32, 256, 8, true, 512, 100, 512));
++    }
++
+     // glu ops
+     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
+         for (int v : {0, 1}) {
+-- 
+2.53.0
+

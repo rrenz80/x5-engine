@@ -1,0 +1,953 @@
+From 4919efcdfb35217b34ee0532efe26b195c0f1174 Mon Sep 17 00:00:00 2001
+From: Motore X5 <motore@localhost>
+Date: Fri, 11 Dec 2026 15:23:46 +0100
+Subject: [PATCH] vulkan: x5 conv chain (concat, state copy, ssm_conv) in one
+ dispatch (written by qwen3.8-flash-next)
+
+---
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |  16 ++
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |   5 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 254 +++++++++++++++++-
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   2 +
+ .../ggml-vulkan/vulkan-shaders/x5_conv.comp   | 123 +++++++++
+ ggml/src/ggml-vulkan/x5-conv-chain.h          | 254 ++++++++++++++++++
+ tests/test-backend-ops.cpp                    |  74 ++++-
+ 7 files changed, 723 insertions(+), 5 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/x5_conv.comp
+ create mode 100644 ggml/src/ggml-vulkan/x5-conv-chain.h
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index 17c316e..0848865 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -318,6 +318,22 @@ struct vk_x5_hc_post_push_constants {
+     float    gate_scale_out;
+ };
+ 
++// causal depthwise conv of the gated delta net + silu + conv history of the next block
++// (x5_conv.comp), 4 taps, strides in elements
++struct vk_x5_conv_push_constants {
++    uint32_t n_t;      // tokens of the sequence
++
++    uint32_t nbx1;     // x:        one token
++    uint32_t nbx2;     // x:        one sequence
++    uint32_t nbs1;     // history in:  one channel (taps - 1 floats)
++    uint32_t nbs2;     // history in:  one sequence
++    uint32_t nbw1;     // w:        one channel of the kernel
++    uint32_t nbd1;     // dst:      one output token
++    uint32_t nbd2;     // dst:      one sequence
++    uint32_t nbh1;     // history out: one channel, the taps packed as the copy lays them out
++    uint32_t nbh2;     // history out: one sequence (the chain is single sequence, unused)
++};
++
+ // the hc_down projection with the group RMSNorm folded into the B operand
+ struct vk_x5_hc_down_push_constants {
+     uint32_t n_embd;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index e6f0fcd..e65c261 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1080,6 +1080,9 @@ struct vk_device_struct {
+     // per workgroup, and the gate input reaches the gate already silu'd and in f16
+     vk_pipeline pipeline_x5_hc_down2;
+     vk_pipeline pipeline_x5_hc_gate2;
++    // gated delta net causal depthwise conv + silu + conv history, one subgroup per workgroup
++    // (x5_conv.comp); it reads the projection output, so the graph's concatenation is skipped
++    vk_pipeline pipeline_x5_conv;
+     // dense MUL_MAT tile, [src0 type][0 = B staged in f16, 1 = B read as f32]
+     vk_pipeline pipeline_x5_mm[GGML_TYPE_COUNT][2];
+     vk_pipeline pipeline_x5_b_f16;
+@@ -1469,6 +1472,8 @@ struct ggml_backend_vk_context {
+     bool fused_hc_post_gate {};
+     // the whole qwen4exp hc mix runs in the x5_hc_* shaders
+     bool fused_x5_hc_mix {};
++    // the gated delta net conv chain (concat, history copy, conv, silu) runs in one x5_conv pass
++    bool fused_x5_conv {};
+     // last tensor whose hc stream mean squares were written to prealloc_x5_hc
+     const ggml_tensor * x5_hc_ms_tensor {};
+     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 1ef1c0c..4005938 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4,6 +4,8 @@
+ #define GGML_COMMON_IMPL_CPP
+ #include "ggml-common.h"
+ 
++#include "x5-conv-chain.h"
++
+ static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
+     vk::PhysicalDeviceProperties props = device.getProperties();
+ 
+@@ -2299,6 +2301,11 @@ static constexpr uint32_t X5_HC_DOWN_BN   = 64;   // tokens per down workgroup
+ static constexpr uint32_t X5_HC_GATE_POS  = 16;   // positions of W_up per gate workgroup, per stream
+ static constexpr uint32_t X5_HC_GATE_BN   = 128;  // tokens per gate workgroup
+ 
++// tile of the gated delta net convolution (x5_conv.comp): one subgroup per workgroup, one channel per
++// lane and X5_CONV_T tokens. They must match the local_size and the tiling of the shader; the channel
++// count is the one x5-conv-chain.h matches the graph against.
++static constexpr uint32_t X5_CONV_T = 64;         // tokens per workgroup, multiple of 32
++
+ // silu(lo) as f16 in the mix staging: 256 half per token padded to 320, i.e. 160 u32 per token; the
+ // padding of 64 half is what keeps the rows apart in the caches, as in the other x5 shaders
+ static constexpr uint32_t X5_HC_LO_STRIDE = 160;  // u32 per token
+@@ -4656,6 +4663,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+             ggml_vk_create_pipeline(device, device->pipeline_x5_hc_gate2, "x5_hc_gate2", x5_hc_gate2_cm1_len, x5_hc_gate2_cm1_data, "main", 6, sizeof(vk_x5_hc_gate2_push_constants), { X5_HC_GATE_POS, X5_HC_GATE_BN, 1 }, {}, 1, true, true, 64);
+         }
+ 
++        // the convolution chain of a gated delta net in one pass: conv, silu and the conv history of
++        // the next block, reading the projection output instead of the graph's concatenation. See
++        // ggml_vk_x5_conv_find(); GGML_VK_DISABLE_X5_CONV keeps the concat and the generic ssm_conv.
++        if (getenv("GGML_VK_DISABLE_X5_CONV") == nullptr) {
++            ggml_vk_create_pipeline(device, device->pipeline_x5_conv, "x5_conv", x5_conv_len, x5_conv_data, "main", 5, sizeof(vk_x5_conv_push_constants), { X5_CONV_CHANNELS, X5_CONV_T, 1 }, {}, 1, false, true, 64);
++        }
++
+         // dense MUL_MAT over quantized weights and the f16 staging of its activations,
+         // see ggml_vk_x5_mm(). GGML_VK_DISABLE_X5_MM keeps them out of the device entirely.
+         if (getenv("GGML_VK_DISABLE_X5_MM") == nullptr) {
+@@ -13587,6 +13601,140 @@ void ggml_vk_ssm_scan(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_te
+         pc, elements);
+ }
+ 
++// the env switch and the pieces the takeover needs, shared by the fusion check and the reorder pass.
++// The chain itself, and why the nodes of the model are not neighbours, are in x5-conv-chain.h.
++static bool ggml_vk_x5_conv_enabled(const ggml_backend_vk_context * ctx) {
++    static const bool disabled = getenv("GGML_VK_DISABLE_X5_CONV") != nullptr;
++
++    return !disabled && !ctx->device->disable_graph_optimize && ctx->device->pipeline_x5_conv != nullptr;
++}
++
++// the chain of x5-conv-chain.h plus what a dispatch needs on top of the shape. Every index the shader
++// uses is an f32 element count from the start of a tensor's buffer, so every tensor has to be f32 with
++// a plain element stride and no misaligned start, no operand may sit partially inside a destination,
++// and every buffer has to fit the storage limits.
++//
++// With full false the checks that read a buffer are left out: the reorder pass runs on the graph
++// before its intermediate tensors have one, and it has to accept everything the fusion check will
++// accept later, because it is what keeps the operands the pass reads allocated. With full true the
++// chain also has to be packed already, which is what the reorder pass did - a fusion covers its span
++// without executing the nodes inside it, so nothing unrelated may be in there.
++static x5_conv_chain ggml_vk_x5_conv_find(const ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph,
++                                          int node_idx, bool full) {
++    const x5_conv_chain none { 0, -1, -1, -1, 0 };
++
++    if (!ggml_vk_x5_conv_enabled(ctx)) {
++        return none;
++    }
++
++    const x5_conv_chain chain = x5_conv_chain_find(cgraph, node_idx, full);
++    if (chain.span == 0) {
++        return none;
++    }
++    if (!full) {
++        return chain;
++    }
++
++    const ggml_tensor * concat = cgraph->nodes[node_idx];
++    const ggml_tensor * hist   = concat->src[0];
++    const ggml_tensor * x      = concat->src[1]->src[0];
++    const ggml_tensor * w      = cgraph->nodes[chain.conv]->src[1];
++    const ggml_tensor * dst    = cgraph->nodes[chain.silu];
++    const ggml_tensor * h_out  = cgraph->nodes[chain.cpy];
++
++    for (int i = node_idx; i <= chain.silu; ++i) {
++        const ggml_tensor * t = cgraph->nodes[i];
++        if (get_misalign_bytes(ctx, t) != 0) {
++            return none;
++        }
++        for (uint32_t s = 0; s < GGML_MAX_SRC; ++s) {
++            if (t->src[s] != nullptr && get_misalign_bytes(ctx, t->src[s]) != 0) {
++                return none;
++            }
++        }
++    }
++
++    // the history the pass reads and the one it writes are either the same row of the recurrent
++    // memory, read and written channel by channel, or two separate ones: a partial overlap would be
++    // a data race inside a single dispatch
++    if (ggml_vk_tensors_overlap(hist, h_out, true)) {
++        return none;
++    }
++    if (ggml_vk_tensors_overlap(x, dst, false)) {
++        return none;
++    }
++
++    // Task 12: the generic src/dst check of the fusion is told to let two pairs of this chain through
++    // (see ggml_vk_compute_forward, the x5_concat/x5_hist note): the history row read against the
++    // history row written, which the check above already reduced to "the same bytes or nothing", and
++    // the storage of the concatenation the pass never builds. (The third pair - the copy's own
++    // destination against the copy node - is the same bytes by construction and is settled by the
++    // elementwise flag on the copy.) Everything else the pass reads has to stay clear of both outputs,
++    // and it is refused here rather than by that check, so that the rule sits in one place. The taps
++    // in particular are a leaf (op NONE), which that check skips entirely.
++    if (ggml_vk_tensors_overlap(hist, dst, false)) {
++        return none;
++    }
++    if (ggml_vk_tensors_overlap(x, h_out, false)) {
++        return none;
++    }
++    if (ggml_vk_tensors_overlap(w, dst, false) || ggml_vk_tensors_overlap(w, h_out, false)) {
++        return none;
++    }
++
++    const int64_t     n_c       = concat->ne[1];
++    const int64_t     n_t       = x->ne[1];
++    const vk_pipeline pipeline  = ctx->device->pipeline_x5_conv;
++    const uint64_t    max_range = ctx->device->properties.limits.maxStorageBufferRange;
++
++    if (ggml_nbytes(x) > max_range || ggml_nbytes(hist) > max_range || ggml_nbytes(w) > max_range ||
++        ggml_nbytes(dst) > max_range || ggml_nbytes(h_out) > max_range) {
++        return none;
++    }
++    if (CEIL_DIV(n_c, (int64_t) pipeline->wg_denoms[0]) > (int64_t) ctx->device->properties.limits.maxComputeWorkGroupCount[0] ||
++        CEIL_DIV(n_t, (int64_t) pipeline->wg_denoms[1]) > (int64_t) ctx->device->properties.limits.maxComputeWorkGroupCount[1]) {
++        return none;
++    }
++
++    return chain;
++}
++
++// one dispatch for the whole chain (x5_conv.comp): the convolution of a gated delta net, its silu and
++// the conv history of the next block. It reads the projection output directly, so the concatenation
++// the graph built is left unbuilt and the copy node is covered here.
++static void ggml_vk_x5_conv(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_cgraph * cgraph, int node_idx) {
++    const x5_conv_chain f = ggml_vk_x5_conv_find(ctx, cgraph, node_idx, true);
++    GGML_ASSERT(f.span > 0 && f.cpy > node_idx && f.conv > f.cpy && f.silu > f.conv);
++
++    const ggml_tensor * concat = cgraph->nodes[node_idx];
++    const ggml_tensor * hist   = concat->src[0];
++    const ggml_tensor * x      = concat->src[1]->src[0];
++    const ggml_tensor * w      = cgraph->nodes[f.conv]->src[1];
++    const ggml_tensor * dst    = cgraph->nodes[f.silu];
++    const ggml_tensor * h_out  = cgraph->nodes[f.cpy];
++
++    vk_pipeline pipeline = ctx->device->pipeline_x5_conv;
++
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++
++    const vk_x5_conv_push_constants pc = {
++        (uint32_t) x->ne[1],
++        ggml_vk_nb_elem(x, 1),    ggml_vk_nb_elem(x, 2),
++        ggml_vk_nb_elem(hist, 1), ggml_vk_nb_elem(hist, 2),
++        ggml_vk_nb_elem(w, 1),
++        ggml_vk_nb_elem(dst, 1),  ggml_vk_nb_elem(dst, 2),
++        // the history of the next block sits where the copy of the tail put it: the taps of one
++        // channel packed together, one row of the recurrent memory per sequence
++        (uint32_t) (X5_CONV_TAPS - 1), ggml_vk_nb_elem(h_out, 2),
++    };
++
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++        { ggml_vk_tensor_subbuffer(ctx, x, true),     ggml_vk_tensor_subbuffer(ctx, hist, true),
++          ggml_vk_tensor_subbuffer(ctx, w, true),     ggml_vk_tensor_subbuffer(ctx, dst, true),
++          ggml_vk_tensor_subbuffer(ctx, h_out, true) },
++        pc, { (uint32_t) x->ne[0], (uint32_t) x->ne[1], 1 });
++}
++
+ void ggml_vk_ssm_conv(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+     ggml_tensor * conv = cgraph->nodes[node_idx];
+     const ggml_tensor * src0 = conv->src[0];
+@@ -15825,6 +15973,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+ 
+         break;
+     case GGML_OP_CONCAT:
++        if (ctx->fused_x5_conv) {
++            // the whole gated delta net conv chain is dispatched here (see ggml_vk_x5_conv_find)
++            ggml_vk_x5_conv(ctx, compute_ctx, cgraph, node_idx);
++            break;
++        }
+         ggml_vk_concat(ctx, compute_ctx, src0, src1, node);
+ 
+         break;
+@@ -18075,6 +18228,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         ctx->fused_topk_qsa = false;
+         ctx->fused_hc_post_gate = false;
+         ctx->fused_x5_hc_mix = false;
++        ctx->fused_x5_conv = false;
+         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
+         const char *fusion_string {};
+         if (!ctx->device->disable_fusion) {
+@@ -18199,6 +18353,22 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 }
+                 op_srcs_fused_elementwise[0] = true;
+                 op_srcs_fused_elementwise[1] = true;
++            } else if (const x5_conv_chain f = ggml_vk_x5_conv_find(ctx, cgraph, i, true); f.span > 0) {
++                // the concat, the conv history copy, the convolution and its silu in one x5_conv pass
++                ctx->num_additional_fused_ops = f.span - 1;
++                // the history of the next block is written by the fused shader
++                ctx->fused_ops_write_mask |= 1 << (f.cpy - i);
++                ctx->fused_x5_conv = true;
++                fusion_string = "X5_CONV";
++                // nothing of the fusion may land on top of an operand that is still read: the pass
++                // reads the projection output and the history row until the very end of the chain
++                std::fill_n(op_srcs_fused_elementwise, f.span, false);
++                // ggml_cpy builds its node as a view of the destination (ggml_cpy_impl) and keeps that
++                // destination as src[1], so the history copy's own src[1] is the very bytes the copy
++                // writes: same base, same size. That is what "elementwise" means for this node, and
++                // it is the same rule GDN_STATE sets for the state copy it folds in. Task 11 died
++                // here: the check below saw the pair and turned the whole fusion off.
++                op_srcs_fused_elementwise[f.cpy - i] = true;
+             } else if (ggml_vk_can_fuse_ssm_conv(ctx, cgraph, i, 2)) {
+                 ctx->num_additional_fused_ops = 2;
+                 fusion_string = "SSM_CONV_BIAS_SILU";
+@@ -18307,6 +18477,29 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+ 
+             bool need_disable = false;
+ 
++            // Task 12: three pairs of the x5_conv chain are part of the takeover rather than hazards.
++            // They are exempted for that fusion only - every other fusion goes through the loop below
++            // exactly as before, and with GGML_VK_DISABLE_X5_CONV the two pointers stay null:
++            //   - the history copy's own destination (src[1] of the copy node) against the copy node:
++            //     ggml_cpy makes the node a view of the row it writes, so the two are the same bytes.
++            //     Handled above with the elementwise flag on the copy, not here.
++            //   - the history row the pass reads (concat->src[0]) against the history row it writes:
++            //     the chain stands in for a copy the model does in place there, so the two are the
++            //     same bytes whenever the state row is read without a copy of it first.
++            //     ggml_vk_x5_conv_find() refused the chain unless they are identical or fully
++            //     disjoint, and x5_conv.comp reads one channel's taps into registers before the
++            //     workgroup owning that channel writes its history back, so no lane reads a value
++            //     another lane has already written;
++            //   - the concatenation and the views of it: the pass never reads or writes them - taking
++            //     the chain over is what makes them unnecessary - so the arena is free to hand that
++            //     storage to the destination.
++            // Everything else the pass reads is still checked by the loop below - x through its
++            // transpose, and the history row against the destination - and ggml_vk_x5_conv_find()
++            // refuses the chain if any of those touches either of its two outputs (the taps are a leaf,
++            // which the loop below skips, so it checks them too).
++            const ggml_tensor * x5_concat = ctx->fused_x5_conv ? cgraph->nodes[i] : nullptr;
++            const ggml_tensor * x5_hist   = x5_concat ? x5_concat->src[0] : nullptr;
++
+             for (int j = 0; j < 2; ++j) {
+                 ggml_tensor *dst = output_nodes[j];
+                 if (!dst) {
+@@ -18329,6 +18522,14 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                                     break;
+                                 }
+                             }
++                            if (!found && x5_concat != nullptr && dst == output_nodes[1] && src == x5_hist) {
++                                // the conv history read and rewritten in place: see the note above
++                                found = true;
++                            }
++                            if (!found && x5_concat != nullptr && x5_conv_is_concat_storage(src, x5_concat)) {
++                                // storage of a concatenation the pass never builds: see the note above
++                                found = true;
++                            }
+                             if (!found) {
+                                 need_disable = true;
+                             }
+@@ -18344,6 +18545,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 ctx->fused_topk_qsa = false;
+                 ctx->fused_hc_post_gate = false;
+                 ctx->fused_x5_hc_mix = false;
++                ctx->fused_x5_conv = false;
+                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
+                 fusion_string = nullptr;
+             }
+@@ -18468,6 +18670,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+     const bool x5_hc_opt = ggml_vk_x5_hc_enabled(ctx);
+     // so does the gate/up pair of an expert slot fed to one x5_mm_id_glu pass
+     const bool x5_moe_glu_opt = ggml_vk_x5_moe_glu_enabled(ctx->device);
++    // so does the conv chain of a gated delta net: concat, history copy, convolution, silu
++    const bool x5_conv_opt = ggml_vk_x5_conv_enabled(ctx);
+ 
+     auto const &is_empty = [](const ggml_tensor * node) -> bool {
+         return node->op == GGML_OP_NONE || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_TRANSPOSE || node->op == GGML_OP_VIEW || node->op == GGML_OP_PERMUTE;
+@@ -18664,6 +18868,35 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+             }
+         }
+ 
++        // the concat, the conv history copy and the convolution of a gated delta net: keep the four
++        // chain nodes together, and keep alive the two inputs the fused pass reads directly (see
++        // ggml_vk_x5_conv_find: the pass reads the projection output and the history row, both of
++        // which the graph would otherwise let go after the concatenation). The nodes the model puts
++        // in between - the state handling of the same layer - are deliberately left for later: the
++        // chain is lifted over them, which is what x5_conv_chain_find() checked is legal.
++        if (x5_conv_opt && graph->nodes[first_unused]->op == GGML_OP_CONCAT) {
++            const x5_conv_chain f = ggml_vk_x5_conv_find(ctx, graph, first_unused, false);
++            if (f.span > 0) {
++                for (const int k : { first_unused, f.cpy, f.conv, f.silu }) {
++                    if (!used[k]) {
++                        new_order.push_back(graph->nodes[k]);
++                        used_node_set.insert(graph->nodes[k]);
++                        used[k] = true;
++                    }
++                }
++                const int last = f.silu;
++                // x, the projection output the pass reads through the transpose the concat needs, and
++                // the history row it reads the taps from
++                params->add_alloc_dep(params->user_data, graph->nodes[first_unused]->src[1]->src[0], graph->nodes[last]);
++                params->add_alloc_dep(params->user_data, graph->nodes[first_unused]->src[0], graph->nodes[last]);
++
++                while (first_unused < graph->n_nodes && used[first_unused]) {
++                    first_unused++;
++                }
++                continue;
++            }
++        }
++
+         // First, grab the next unused node.
+         current_set.push_back(first_unused);
+ 
+@@ -18709,7 +18942,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+                 match_pattern(hc_post_gate_pattern, j) ||
+                 match_pattern(hc_post_sigmoid_gate_pattern, j) ||
+                 (x5_hc_opt && match_pattern(x5_hc_mix_pattern, j)) ||
+-                (x5_moe_glu_opt && ggml_vk_x5_moe_glu_pair(graph, j, &x5_gate, &x5_up, &x5_glu))) {
++                (x5_moe_glu_opt && ggml_vk_x5_moe_glu_pair(graph, j, &x5_gate, &x5_up, &x5_glu)) ||
++                (x5_conv_opt && graph->nodes[j]->op == GGML_OP_CONCAT && ggml_vk_x5_conv_find(ctx, graph, j, false).span > 0)) {
+                 continue;
+             }
+             bool ok = true;
+@@ -20470,6 +20704,24 @@ std::string vk_perf_logger::get_node_fusion_name(const ggml_tensor * node, const
+         name += "(" + std::to_string(node->ne[0]) + "," + std::to_string(node->ne[1]) + "," + std::to_string(node->ne[2]) + "," + std::to_string(node->ne[3]) + ")";
+         return fusion_str + name;
+     }
++    // the conv and the copy/elementwise nodes of the prompt graph are many small ones that all print
++    // the same way; with no shapes the profile cannot say which chain each one belongs to
++    if (node->op == GGML_OP_SSM_CONV || node->op == GGML_OP_CONCAT || node->op == GGML_OP_ADD ||
++        node->op == GGML_OP_MUL || node->op == GGML_OP_SCALE || node->op == GGML_OP_CPY ||
++        node->op == GGML_OP_CONT) {
++        const auto ne_str = [](const ggml_tensor * t) {
++            return "(" + std::to_string(t->ne[0]) + "," + std::to_string(t->ne[1]) + "," +
++                         std::to_string(t->ne[2]) + "," + std::to_string(t->ne[3]) + ")";
++        };
++        std::string name = std::string(ggml_op_name(node->op)) + " dst" + ne_str(node);
++        if (node->src[0] != nullptr) {
++            name += " s0" + ne_str(node->src[0]) + (ggml_is_contiguous(node->src[0]) ? "" : " nc");
++        }
++        if (node->src[1] != nullptr) {
++            name += " s1" + ne_str(node->src[1]);
++        }
++        return fusion_str + name;
++    }
+     if (node->op == GGML_OP_FLASH_ATTN_EXT) {
+         const ggml_tensor * dst = node;
+         const ggml_tensor * q = node->src[0];
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 8bd9c11..36a14cb 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1153,6 +1153,8 @@ void process_shaders() {
+     // hc mix, see ggml_vk_x5_hc_mix()
+     string_to_spv("x5_hc_norm", "x5_hc_norm.comp", {}, true);
+     string_to_spv("x5_hc_post", "x5_hc_post.comp", {}, true);
++    // gated delta net conv + silu + conv history, see ggml_vk_x5_conv_find()
++    string_to_spv("x5_conv", "x5_conv.comp", {}, true);
+     string_to_spv("x5_hc_down", "x5_hc_down.comp", {}, true, true);
+     string_to_spv("x5_hc_gate", "x5_hc_gate.comp", {}, true, true);
+     string_to_spv("x5_hc_down2", "x5_hc_down2.comp", {}, true, true);
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/x5_conv.comp b/ggml/src/ggml-vulkan/vulkan-shaders/x5_conv.comp
+new file mode 100644
+index 0000000..d3d7bf7
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/x5_conv.comp
+@@ -0,0 +1,123 @@
++#version 450
++
++// Motore X5: the causal depthwise convolution of the qwen4exp gated delta net, with the silu and the
++// conv history of the next block folded in. The pass covers the whole chain the graph builds - the
++// concatenation, the copy that stores the history back, the convolution and its silu - see
++// x5-conv-chain.h for what it insists on: the silu is part of the chain and is applied to every value
++// written, so a convolution without one is left to the generic ssm_conv shader.
++//
++//   dst[c, t] = silu(dot(vec4(in[t], in[t+1], in[t+2], in[t+3]), vec4(w[c,0], w[c,1], w[c,2], w[c,3])))
++//   in[t + p] = hist[c * (TAPS - 1) + t + p]          for t + p < TAPS - 1
++//             = x[c, t + p - (TAPS - 1)]              otherwise
++//
++// The graph builds the input of the convolution as CONCAT(conv history, transpose(x)), see
++// build_conv_state_at(): a transposed copy of x that nothing but the convolution ever reads, and the
++// convolution then writes its result back along channels, i.e. transposed again. Here the input rows
++// are read the way the projection wrote them - one lane per channel, so the 4 taps of a token slide
++// through registers and one coalesced load and one coalesced store cover each token. No shared
++// memory: one workgroup is one subgroup (64 lanes) over 64 channels x X5_CONV_T tokens.
++//
++// The history the next block needs is the last TAPS-1 tokens of x, which is what the graph copies out
++// of the concatenation. The first token group of a sequence writes it here: it is the only group that
++// reads the old history (as the taps of its first tokens), it reads those values into registers before
++// the token loop and writes the new ones after a barrier, lane by lane, so the read and the write of a
++// channel never cross.
++//
++// Fixed shape: 4 taps and 64 channels per workgroup, both enforced by ggml_vk_x5_conv_find(). There
++// is no guard on the channel of a lane: a workgroup only runs where 64 channels exist, because the
++// takeover rejects a channel count that is not a multiple of the workgroup width.
++
++#ifndef X5_CONV_T
++#define X5_CONV_T 64
++#endif
++
++#extension GL_EXT_control_flow_attributes : enable
++
++layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++
++const uint ch   = 64;        // channels per workgroup, one per lane
++const uint taps = 4;         // taps of the convolution, i.e. conv kernel size
++
++layout(push_constant) uniform parameter
++{
++    uint n_t;      // tokens of the sequence
++
++    uint nbx1;     // x:  one token
++    uint nbx2;     // x:  one sequence
++    uint nbs1;     // hist in:  one channel (taps - 1 floats)
++    uint nbs2;     // hist in:  one sequence
++    uint nbw1;     // w:  one channel
++    uint nbd1;     // dst: one output token
++    uint nbd2;     // dst: one sequence
++    uint nbh1;     // hist out: one channel (taps - 1 floats)
++    uint nbh2;     // hist out: one sequence
++};
++
++layout(binding = 0, std430) readonly  buffer X  { float data_x[]; };
++layout(binding = 1, std430) readonly  buffer S  { float data_s[]; };
++layout(binding = 2, std430) readonly  buffer W  { float data_w[]; };
++layout(binding = 3, std430) writeonly buffer D  { float data_d[]; };
++// hist in and hist out can be the same memory: the pass reads a channel's history before writing it
++layout(binding = 4, std430)           buffer H  { float data_h[]; };
++
++float silu(const float v) {
++    return v / (1.0f + exp(-v));
++}
++
++void main() {
++    const uint lane = gl_LocalInvocationID.x;
++    const uint c    = gl_WorkGroupID.x * ch + lane;
++    const uint t0   = gl_WorkGroupID.y * X5_CONV_T;
++    const uint is   = gl_WorkGroupID.z;
++
++    // the token groups are rounded up, and a group that starts past the end of the sequence writes
++    // nothing: leaving here also keeps every read of x inside the row
++    if (t0 >= n_t) {
++        return;
++    }
++
++    const uint xb = is * nbx2 + c;
++    const uint db = is * nbd2 + c;
++    const uint wb = c * nbw1;
++
++    const vec4 wv = vec4(data_w[wb], data_w[wb + 1u], data_w[wb + 2u], data_w[wb + 3u]);
++
++    // the taps before token t0: the history for the first group, the rows of x for the others
++    float h1;
++    float h2;
++    float h3;
++    if (t0 == 0u) {
++        const uint sb = is * nbs2 + c * nbs1;
++        h1 = data_s[sb + (taps - 1u) - 1u];
++        h2 = data_s[sb + (taps - 1u) - 2u];
++        h3 = data_s[sb];
++    } else {
++        h1 = data_x[xb + (t0 - 1u) * nbx1];
++        h2 = data_x[xb + (t0 - 2u) * nbx1];
++        h3 = data_x[xb + (t0 - 3u) * nbx1];
++    }
++
++    const uint nj = min(n_t - t0, X5_CONV_T);
++
++    for (uint j = 0; j < nj; ++j) {
++        const float h0 = data_x[xb + (t0 + j) * nbx1];
++
++        data_d[db + (t0 + j) * nbd1] = silu(dot(vec4(h3, h2, h1, h0), wv));
++
++        h3 = h2;
++        h2 = h1;
++        h1 = h0;
++    }
++
++    // the history of the next block: the last taps-1 tokens of x, in the same slots the pass read
++    if (t0 == 0u) {
++        barrier();
++
++        const uint hb = is * nbh2 + c * nbh1;
++
++        [[unroll]]
++        for (uint j = 0; j < taps - 1u; ++j) {
++            data_h[hb + j] = data_x[xb + (n_t - (taps - 1u) + j) * nbx1];
++        }
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/x5-conv-chain.h b/ggml/src/ggml-vulkan/x5-conv-chain.h
+new file mode 100644
+index 0000000..91ace4e
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/x5-conv-chain.h
+@@ -0,0 +1,254 @@
++// The convolution chain of a qwen4exp gated delta net, as the graph builds it, and what one x5_conv
++// pass needs in order to take it over (x5_conv.comp).
++//
++// llama_model_qwen4exp builds the input of the convolution in the graph (build_conv_state_at together
++// with llm_graph_context::build_conv_state_store):
++//
++//   concat = CONCAT(hist, TRANSPOSE(x))            [TAPS-1 + n_t, n_c]   hist: the row of the cache
++//   cpy    = CPY(VIEW(concat, tail), cell)         the last TAPS-1 columns back into that same row
++//   conv   = SSM_CONV(concat, w)                   [n_c, n_t]
++//   silu   = SILU(conv)
++//
++// The transposed copy of x is read by the convolution and by nothing else, and the convolution walks
++// its result back along channels, so x crosses memory twice and is transposed twice. One x5_conv pass
++// reads x the way the projection wrote it, slides the taps through registers, and writes the history
++// the next block reads itself: the concatenation is never built and the copy is covered.
++//
++// What the graph really looks like is not four neighbours. Between the copy and the convolution the
++// model queues the state handling of the same layer - a FILL, a GET_ROWS and two CPY over the ssm
++// state cache, and their views - and only then comes the convolution. So the search walks forward to
++// the three chain nodes and reports the unrelated nodes it stepped over ("noise"): the reorder pass of
++// ggml_vk_graph_optimize lifts the whole chain above them, which is legal only when none of them
++// touches anything the chain reads or writes. The fusion itself insists on a span with nothing inside
++// but the chain and its views, because a fused span is never executed node by node.
++//
++// The search is graph shape only - no device, no buffer, no queue - so that the host test
++// (micro/prova_conv_c10.cpp) runs the same code the backend runs, on a copy of the model's graph. The
++// checks that do need a buffer (misalignment, overlap, storage limits) are added by
++// ggml_vk_x5_conv_find() in ggml-vulkan.cpp.
++
++#pragma once
++
++#include "ggml.h"
++#include "ggml-impl.h"
++
++// the chain, and the tile that takes it over
++enum {
++    X5_CONV_TAPS       = 4,   // taps of the convolution, i.e. the conv kernel size
++    X5_CONV_CHANNELS   = 64,  // channels per workgroup, one per lane of the subgroup
++    X5_CONV_MIN_TOKENS = 32,  // generate has a couple of tokens: there the generic tile is cheaper
++    X5_CONV_WINDOW     = 24,  // how far past the concatenation the chain may start
++    X5_CONV_NOISE_MAX  = 12,  // how many unrelated nodes may sit inside the span
++    X5_CONV_SPAN_MAX   = 8,   // what a packed span may hold: the fusion array has a fixed size
++};
++
++struct x5_conv_chain {
++    int span;   // 0 when this is not a chain to take over, otherwise the nodes it covers
++    int cpy;    // the node storing the conv history back into the cache
++    int conv;   // the SSM_CONV
++    int silu;   // the SILU on top of it; always >= 0, the shader applies the silu unconditionally
++    int noise;  // nodes inside the span that are neither chain nor view, the ones the reorder lifts over
++};
++
++// view ops carry no work: a span may hold them anywhere, and the reorder pass treats them the same way
++static inline bool x5_conv_is_empty(const struct ggml_tensor * node) {
++    return node->op == GGML_OP_NONE || node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE ||
++           node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE;
++}
++
++static inline const struct ggml_tensor * x5_conv_base(const struct ggml_tensor * t) {
++    return t->view_src ? t->view_src : t;
++}
++
++// The storage of the concatenation itself, or of a view of it (the tail the graph copies into the
++// recurrent memory). The pass never reads or writes any of it - taking the chain over is exactly
++// what makes the concatenation unnecessary - so the allocator is free to hand those bytes to the
++// destination, and the src/dst overlap check of the fusion must not treat them as a hazard. What the
++// pass does read (x, the history row, the taps) is checked against both outputs by
++// ggml_vk_x5_conv_find(). Task 12; see the note in ggml_vk_compute_forward.
++static inline bool x5_conv_is_concat_storage(const struct ggml_tensor * t, const struct ggml_tensor * concat) {
++    return x5_conv_base(t) == concat;
++}
++
++// Whether two nodes touch the same storage through one hop or through a view of it, in either
++// direction: the same question the reorder pass asks itself with is_src_of. A node the chain is lifted
++// over must not answer it for any node of the chain, otherwise the lift moves a read past a write, or
++// a write in front of a read.
++static inline bool x5_conv_touches(const struct ggml_tensor * a, const struct ggml_tensor * b) {
++    for (uint32_t s = 0; s < GGML_MAX_SRC; ++s) {
++        if ((a->src[s] != NULL && x5_conv_base(a->src[s]) == x5_conv_base(b)) ||
++            (b->src[s] != NULL && x5_conv_base(b->src[s]) == x5_conv_base(a))) {
++            return true;
++        }
++    }
++    return x5_conv_base(a) == x5_conv_base(b);
++}
++
++// the chain starting at node_idx (a CONCAT), or span 0. With strict set, nothing but view ops may sit
++// between the four chain nodes - that is the form the fusion can dispatch, because the nodes covered by
++// a fusion are not executed one by one. Without it the chain may be spread over X5_CONV_WINDOW nodes,
++// which is what the reorder pass packs together.
++static inline struct x5_conv_chain x5_conv_chain_find(const struct ggml_cgraph * cgraph, int node_idx, bool strict) {
++    const struct x5_conv_chain none { 0, -1, -1, -1, 0 };
++
++    const struct ggml_tensor * concat = cgraph->nodes[node_idx];
++    if (concat->op != GGML_OP_CONCAT || concat->type != GGML_TYPE_F32 ||
++        (concat->flags & GGML_TENSOR_FLAG_OUTPUT) ||
++        ggml_node_get_use_count(cgraph, node_idx) != 2) {
++        return none;
++    }
++
++    // the two halves of the concatenation: the history row, and x seen through the transpose the
++    // concatenation needs. The pass reads x directly, so the transpose has to be a transpose of a
++    // tensor laid out [n_c, n_t] with a plain element stride - that is what makes "column t + TAPS-1
++    // of the concatenation" the same value as "channel c, token t of x".
++    const struct ggml_tensor * hist = concat->src[0];
++    const struct ggml_tensor * xt   = concat->src[1];
++    const struct ggml_tensor * x    = xt ? xt->src[0] : NULL;
++
++    const int64_t n_c = concat->ne[1];
++    const int64_t n_t = x ? x->ne[1] : 0;
++
++    if (concat->ne[2] != 1 || concat->ne[0] != (int64_t) X5_CONV_TAPS - 1 + n_t) {
++        return none;
++    }
++    if (hist == NULL || hist->type != GGML_TYPE_F32 || hist->ne[0] != (int64_t) X5_CONV_TAPS - 1 ||
++        hist->ne[1] != n_c || hist->ne[2] != 1 || hist->nb[0] != (int64_t) sizeof(float)) {
++        return none;
++    }
++    if (xt == NULL || xt->op != GGML_OP_TRANSPOSE || xt->src[0] != x ||
++        xt->ne[0] != n_t || xt->ne[1] != n_c || xt->ne[2] != 1) {
++        return none;
++    }
++    // x can be the strided view of a wider projection (build_qkvz takes the qkv rows out of the fused
++    // qkvz matmul), which is fine: the pass is told every stride. Only the element stride has to be
++    // plain, because the channels of a token are read one element at a time.
++    if (x == NULL || x->type != GGML_TYPE_F32 || x->ne[0] != n_c) {
++        return none;
++    }
++    if (x->nb[0] != (int64_t) sizeof(float)) {
++        return none;
++    }
++    if (n_t < X5_CONV_MIN_TOKENS) {
++        return none;
++    }
++    if (n_c % X5_CONV_CHANNELS != 0) {
++        return none;
++    }
++
++    const int stop = node_idx + X5_CONV_WINDOW < (int) cgraph->n_nodes ? node_idx + X5_CONV_WINDOW
++                                                                       : (int) cgraph->n_nodes;
++
++    // the copy of the conv history: the tail of the concatenation into a row of the recurrent memory.
++    // Its destination is what the pass writes instead, so the copy has to lay the taps of one channel
++    // next to each other, in the order the pass reads them back as the taps of the first tokens.
++    int cpy = -1;
++    int tail_idx = -1;
++
++    for (int k = node_idx + 1; k < stop && cpy < 0; ++k) {
++        const struct ggml_tensor * n = cgraph->nodes[k];
++        if (n->op != GGML_OP_CPY || n->src[0] == NULL || n->src[0]->view_src != concat) {
++            continue;
++        }
++        const struct ggml_tensor * tail = n->src[0];
++
++        // the tail is a node of the graph (a view of the concatenation), and once the reorder pass has
++        // packed the chain its node sits past the span: search the whole graph, not just the gap
++        int t_idx = -1;
++        for (int v = 0; v < cgraph->n_nodes; ++v) {
++            if (cgraph->nodes[v] == tail) {
++                t_idx = v;
++                break;
++            }
++        }
++        if (t_idx < 0 || ggml_node_get_use_count(cgraph, t_idx) != 1) {
++            return none;
++        }
++        if (tail->ne[0] != (int64_t) X5_CONV_TAPS - 1 || tail->ne[1] != n_c || tail->ne[2] != 1 ||
++            tail->nb[0] != (int64_t) sizeof(float) || tail->nb[1] != concat->nb[1] ||
++            tail->view_offs != (size_t) ggml_row_size(concat->type, n_t)) {
++            return none;
++        }
++        if (n->type != GGML_TYPE_F32 || n->nb[0] != (int64_t) sizeof(float) ||
++            n->ne[0] != (int64_t) (X5_CONV_TAPS - 1) * n_c || n->ne[1] != 1) {
++            return none;
++        }
++        cpy      = k;
++        tail_idx = t_idx;
++    }
++
++    if (cpy < 0) {
++        return none;
++    }
++
++    // the convolution of that very concatenation
++    int conv = -1;
++    for (int k = cpy + 1; k < stop; ++k) {
++        const struct ggml_tensor * n = cgraph->nodes[k];
++        if (n->op == GGML_OP_SSM_CONV && n->src[0] == concat) {
++            conv = k;
++            break;
++        }
++    }
++    if (conv < 0) {
++        return none;
++    }
++
++    const struct ggml_tensor * w = cgraph->nodes[conv]->src[1];
++    if (w == NULL || w->type != GGML_TYPE_F32 || w->nb[0] != (int64_t) sizeof(float) ||
++        w->ne[0] != (int64_t) X5_CONV_TAPS || w->ne[1] != n_c) {
++        return none;
++    }
++
++    // the silu, and only the silu: x5_conv.comp applies it to every value it writes, so a chain
++    // without it is left to the generic path rather than computed wrong. One use for the convolution,
++    // otherwise its unwritten result would be read by somebody else.
++    int silu = -1;
++    for (int k = conv + 1; k < stop; ++k) {
++        const struct ggml_tensor * n = cgraph->nodes[k];
++        if (!x5_conv_is_empty(n)) {
++            if (n->op == GGML_OP_UNARY && ggml_get_unary_op(n) == GGML_UNARY_OP_SILU &&
++                n->src[0] == cgraph->nodes[conv] && ggml_node_get_use_count(cgraph, conv) == 1) {
++                silu = k;
++            }
++            break;
++        }
++    }
++    if (silu < 0) {
++        return none;
++    }
++
++    // the destination is the silu, written along channels exactly as x came out of the projection
++    const struct ggml_tensor * dst = cgraph->nodes[silu];
++    if (dst->ne[0] != n_c || dst->ne[1] != n_t || dst->ne[2] != 1 || dst->ne[3] != 1 ||
++        dst->type != GGML_TYPE_F32 || dst->nb[0] != (int64_t) sizeof(float)) {
++        return none;
++    }
++
++    // whatever else the span holds has to be liftable: the reorder pass puts it after the whole chain
++    int noise = 0;
++    const struct ggml_tensor * chain[4] = { concat, cgraph->nodes[cpy], cgraph->nodes[conv], dst };
++
++    if (strict && silu - node_idx + 1 > X5_CONV_SPAN_MAX) {
++        return none;
++    }
++    for (int k = node_idx + 1; k <= silu; ++k) {
++        if (k == cpy || k == conv || k == silu || k == tail_idx) {
++            continue;
++        }
++        const struct ggml_tensor * n = cgraph->nodes[k];
++        if (x5_conv_is_empty(n)) {
++            continue;
++        }
++        if (++noise > X5_CONV_NOISE_MAX || strict) {
++            return none;
++        }
++        for (unsigned j = 0; j < sizeof(chain) / sizeof(chain[0]); ++j) {
++            if (x5_conv_touches(n, chain[j])) {
++                return none;
++            }
++        }
++    }
++
++    return x5_conv_chain { silu - node_idx + 1, cpy, conv, silu, noise };
++}
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 6a4c4c9..d5d3cc9 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -5831,6 +5831,7 @@ struct test_ssm_conv_concat_fusion : public test_case {
+     const int64_t   n_s;
+     const bool      use_silu;
+     const bool      has_state_cpy;
++    const bool      noise;
+ 
+     ggml_tensor * conv_out_node  = nullptr;
+     ggml_tensor * state_out_node = nullptr;
+@@ -5843,18 +5844,33 @@ struct test_ssm_conv_concat_fusion : public test_case {
+     bool run_whole_graph() override { return true; }
+ 
+     std::string vars() override {
+-        return VARS_TO_STR7(type, d_conv, d_inner, n_t, n_s, use_silu, has_state_cpy);
++        return VARS_TO_STR8(type, d_conv, d_inner, n_t, n_s, use_silu, has_state_cpy, noise);
+     }
+ 
+     test_ssm_conv_concat_fusion(ggml_type type, int64_t d_conv, int64_t d_inner, int64_t n_t, int64_t n_s,
+-                                bool use_silu, bool has_state_cpy)
++                                bool use_silu, bool has_state_cpy, bool noise = false)
+         : type(type), d_conv(d_conv), d_inner(d_inner), n_t(n_t), n_s(n_s),
+-          use_silu(use_silu), has_state_cpy(has_state_cpy) {}
++          use_silu(use_silu), has_state_cpy(has_state_cpy), noise(noise) {}
+ 
+     double max_nmse_err(ggml_backend_t backend) override {
+         return is_htp_backend(backend) ? 1e-4 : test_case::max_nmse_err(backend);
+     }
+ 
++    // the row numbers of the ssm state cache have to stay inside it; everything else is the usual draw
++    void initialize_tensors(ggml_context * ctx) override {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++            if (t->op == GGML_OP_NONE && t->type == GGML_TYPE_I32) {
++                std::vector<int32_t> data(ggml_nelements(t));
++                for (size_t i = 0; i < data.size(); ++i) {
++                    data[i] = (int32_t) (i % (n_s + 1));
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int32_t));
++            } else {
++                init_tensor_uniform(t);
++            }
++        }
++    }
++
+     std::vector<ggml_tensor *> fusion_test_nodes() override {
+         if (has_state_cpy && state_out_node) {
+             return { conv_out_node, state_out_node };
+@@ -5904,9 +5920,36 @@ struct test_ssm_conv_concat_fusion : public test_case {
+             ggml_build_forward_expand(gf, state_out_node);
+         }
+ 
++        // The model does not put the convolution next to the copy of the history: what it queues in
++        // between is the ssm state handling of the same layer (build_rs over the ssm state cache - a
++        // FILL, a GET_ROWS of this ubatch's rows, and copies back into the cache), and only then comes
++        // the convolution. The takeover has to step over those nodes and lift the chain above them.
++        if (noise) {
++            ggml_tensor * ssm_cache = ggml_new_tensor_2d(ctx, type, s_cols * d_inner, n_s + 2);
++            ggml_set_name(ssm_cache, "ssm_cache");
++
++            ggml_tensor * ssm_other = ggml_new_tensor_2d(ctx, type, s_cols * d_inner, n_s);
++            ggml_set_name(ssm_other, "ssm_other");
++
++            ggml_tensor * ssm_rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_s);
++            ggml_set_name(ssm_rows, "ssm_rows");
++
++            ggml_tensor * gathered = ggml_get_rows(ctx, ssm_cache, ssm_rows);
++            ggml_set_name(gathered, "ssm_gathered");
++
++            ggml_build_forward_expand(gf, ggml_fill(ctx, ssm_cache, 0.0f));
++            ggml_build_forward_expand(gf, gathered);
++            ggml_build_forward_expand(gf, ggml_cpy(ctx,
++                    ggml_view_1d(ctx, gathered, s_cols * d_inner * n_s, 0),
++                    ggml_view_2d(ctx, ssm_cache, s_cols * d_inner, n_s, ssm_cache->nb[1],
++                                 2 * ssm_cache->nb[1])));
++            ggml_build_forward_expand(gf, ggml_cpy(ctx,
++                    ggml_view_1d(ctx, gathered, s_cols * d_inner * n_s, 0),
++                    ggml_view_2d(ctx, ssm_other, s_cols * d_inner, n_s, ssm_other->nb[1], 0)));
++        }
++
+         ggml_tensor * out = ggml_ssm_conv(ctx, conv_x, weight);
+         ggml_set_name(out, "conv_raw");
+-
+         if (use_silu) {
+             out = ggml_silu(ctx, out);
+             ggml_set_name(out, "conv_silu");
+@@ -14689,6 +14732,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+ 
++    // qwen4exp gated delta net: one x5_conv workgroup covers 64 channels x 64 tokens, so these cover a
++    // whole tile grid (1024 tokens), a rounded up last group, and a channel count the tile won't take.
++    // noise adds back what the model queues between the history copy and the convolution (the ssm state
++    // handling of the same layer), which is the shape the graph really has. Without a silu the chain is
++    // left to the generic path: x5_conv.comp applies the silu to every value it writes.
++    for (bool use_silu : {false, true}) {
++        for (bool noise : {false, true}) {
++            test_cases.emplace_back(new test_ssm_conv_concat_fusion(GGML_TYPE_F32, 4, 8192, 1024, 1, use_silu, true, noise));
++            test_cases.emplace_back(new test_ssm_conv_concat_fusion(GGML_TYPE_F32, 4, 8192,  100, 1, use_silu, true, noise));
++            test_cases.emplace_back(new test_ssm_conv_concat_fusion(GGML_TYPE_F32, 4,  256,   64, 1, use_silu, true, noise));
++        }
++        test_cases.emplace_back(new test_ssm_conv_concat_fusion(GGML_TYPE_F32, 4, 449, 100, 1, use_silu, true, false));
++    }
++
+ 
+     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 16, 1, 1024, 1, 32, 4)); // Mamba-1
+     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 64, 64, 112, 2, 32, 4)); // Zamba2 (real hparams: d_inner=7168, dt_rank=112, n_group=2 -> head_dim=7168/112=64)
+@@ -17878,6 +17935,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {4,   3328, 1, 1}, {4, 3328, 1, 1})); // generate
+     test_cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_F32, {515, 3328, 1, 1}, {4, 3328, 1, 1}, true));  // prefill
+     test_cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_F32, {4,   3328, 1, 1}, {4, 3328, 1, 1}, true));  // generate
++
++    // qwen4exp gated delta net, conv + silu with no bias: the x5_conv tile is 64 channels x 64
++    // tokens, so these cover a full tile grid, one exact tile, a rounded up token group, two
++    // sequences, and a channel count the tile does not take (the generic ssm_conv tile).
++    test_cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_F32, {1027, 8192, 1, 1}, {4, 8192, 1, 1}, false));  // pp of 1024 tokens
++    test_cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_F32, {67,   8192, 1, 1}, {4, 8192, 1, 1}, false));   // one token group exactly
++    test_cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_F32, {132,  8192, 1, 1}, {4, 8192, 1, 1}, false));   // 129 tokens: 1 of the last group
++    test_cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_F32, {70,   8192, 2, 1}, {4, 8192, 1, 1}, false));   // 67 tokens, 2 sequences
++    test_cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_F32, {67,   449,  1, 1}, {4, 449,  1, 1}, false));   // 449 channels: not a tile row
+     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 96, 64, 128, 8, 512, 1)); // Nemotron-3-Puzzle prefill
+     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 96, 64, 128, 8, 1,   1)); // Nemotron-3-Puzzle generate
+     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 64, 48, 1, 512, 1)); // prefill
+-- 
+2.53.0
+

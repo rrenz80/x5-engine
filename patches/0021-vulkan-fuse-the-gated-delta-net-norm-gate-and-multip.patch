@@ -1,0 +1,626 @@
+From 0d91ba81d1b62c1dcfe463964d58ee914b08e50d Mon Sep 17 00:00:00 2001
+From: rrenz80 <lorenzo.mirgaldi@gmail.com>
+Date: Sat, 12 Dec 2026 15:56:42 +0100
+Subject: [PATCH 21/21] vulkan: fuse the gated delta net norm, gate and
+ multiply in one pass (written by qwen3.8-flash-next)
+
+---
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |  13 ++
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |  14 ++
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 185 +++++++++++++++++-
+ .../vulkan-shaders/generic_binary_head.glsl   |   7 +
+ .../ggml-vulkan/vulkan-shaders/rms_norm.comp  |  37 ++++
+ .../vulkan-shaders/rms_norm_partials.comp     |  20 ++
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   4 +
+ tests/test-backend-ops.cpp                    | 119 +++++++++++
+ 8 files changed, 397 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index 0848865..3ad6dbb 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -697,6 +697,19 @@ struct vk_op_binary_push_constants {
+     float param1; float param2; int32_t param3;
+ };
+ 
++// rms_norm / rms_norm_partials compiled with RMS_NORM_GATE_FUSION: the four nodes of a gated delta net
++// gate in one pass, with the gate view (a slice of the qkvz projection rows) as a fifth buffer. The
++// three fields are element counts from the start of that descriptor and mirror, in order, the
++// RMS_NORM_GATE_FUSION block of the push_constant struct in generic_binary_head.glsl.
++struct vk_op_rms_norm_gate_push_constants {
++    vk_op_binary_push_constants bin;
++    uint32_t gate_nb1;     // ggml nb[1] of the gate view
++    uint32_t gate_nb2;     // ggml nb[2] of the gate view - the tokens of a projection row are apart
++    uint32_t gate_offset;  // where the view starts in its buffer, like get_aoffset()/get_doffset()
++};
++
++static_assert(sizeof(vk_op_rms_norm_gate_push_constants) == sizeof(vk_op_binary_push_constants) + 3 * sizeof(uint32_t));
++
+ struct vk_op_concat_push_constants : vk_op_binary_push_constants {};
+ 
+ static_assert(sizeof(vk_op_concat_push_constants) == sizeof(vk_op_binary_push_constants));
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 71c46fa..6637b6f 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -610,6 +610,12 @@ static constexpr std::initializer_list<ggml_op> rms_norm_mul_rope_view_set_rows_
+ 
+ static constexpr std::initializer_list<ggml_op> rms_norm_view_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_VIEW, GGML_OP_SET_ROWS };
+ 
++// The gate of a gated delta net (build_norm_gated): the norm, its weight, the sigmoid of a slice of the
++// qkvz projection and the multiply of the two. It is not a chain - the sigmoid reads the qkvz slice, not
++// the norm - so it goes through ggml_can_fuse_subgraph() plus the edge checks of
++// ggml_vk_can_fuse_rms_norm_gate(), not through ggml_can_fuse().
++static constexpr std::initializer_list<ggml_op> rms_norm_gate_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
++
+ static constexpr std::initializer_list<ggml_op> rope_view_set_rows_pattern { GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
+ 
+ // scale_out*sigmoid(scale_in*x) as the hc_post weights (qwen4exp hc_combine)
+@@ -729,6 +735,10 @@ enum rms_norm_mode {
+     // {RMS_NORM, SCALE} of the gated-delta-net l2 norm (build_gdn_l2_norm): the SCALE factor is a
+     // scalar in op_params, so the norm result never reaches memory. See ggml_vk_can_fuse_rms_norm_scale.
+     RMS_NORM_SCALE,
++    // {RMS_NORM, MUL(weight), SIGMOID(gate view), MUL} of a gated delta net gate, one rms_norm pass for
++    // all four: neither the norm result nor the gate value reaches memory. See
++    // ggml_vk_can_fuse_rms_norm_gate().
++    RMS_NORM_GATE,
+     RMS_NORM_COUNT,
+ };
+ 
+@@ -1000,6 +1010,10 @@ struct vk_device_struct {
+     // GGML_VK_DISABLE_X5_RMS_SCALE is absent
+     std::array<vk_pipeline, 3> pipeline_rms_norm_scale_f32 {};
+     vk_pipeline pipeline_rms_norm_scale_partials_f32 {};
++    // f32 rms_norm with the whole gate of a gated delta net folded into the epilogue (weight multiply,
++    // sigmoid of the strided z view, multiply); created only when GGML_VK_DISABLE_X5_RMS_GATE is absent
++    std::array<vk_pipeline, 3> pipeline_rms_norm_gate_f32 {};
++    vk_pipeline pipeline_rms_norm_gate_partials_f32 {};
+     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_f32_f32;
+     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_f32_f16;
+     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_bf16_bf16;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 1dbc14d..437b3f2 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4266,6 +4266,24 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         ggml_vk_create_pipeline(device, device->pipeline_rms_norm_scale_partials_f32, "rms_norm_scale_partials_f32", rms_norm_scale_partials_f32_len, rms_norm_scale_partials_f32_data, "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 0}, 1, true);
+     }
+ 
++    // The gate of the gated delta net reaches the graph as RMS_NORM + MUL(weight) + SIGMOID(z view) +
++    // MUL (build_norm_gated), and rms_norm_gate_f32 does those four nodes in one pass: the norm result
++    // and the gate value never reach memory. It needs a buffer for the z view (binding 5) and the three
++    // extra push constants that come with it, so the family is only created when the device can carry
++    // them. GGML_VK_DISABLE_X5_RMS_GATE leaves the pipelines null and the four dispatches of v0.12.
++    // See ggml_vk_can_fuse_rms_norm_gate() and ggml_vk_x5_rms_gate_enabled().
++    if (getenv("GGML_VK_DISABLE_X5_RMS_GATE") == nullptr &&
++        sizeof(vk_op_rms_norm_gate_push_constants) <= device->properties.limits.maxPushConstantsSize) {
++        for (uint32_t i = 0; i < 3; ++i) {
++            const uint32_t block_size = 128u << i;
++            const std::string suffix = "_" + std::to_string(block_size);
++            // do_multiply = 1: the weight of the norm is the MUL of the pattern, and the gate epilogue
++            // of rms_norm.comp lives in the do_multiply branches only
++            ggml_vk_create_pipeline2(device, device->pipeline_rms_norm_gate_f32[i], "rms_norm_gate_f32" + suffix, RMS_SHADER(rms_norm_gate_f32), "main", 6, sizeof(vk_op_rms_norm_gate_push_constants), {1, 1, 1}, {0, 1, 0, block_size, rms_unroll}, 1, true, rms_subgroups);
++        }
++        ggml_vk_create_pipeline(device, device->pipeline_rms_norm_gate_partials_f32, "rms_norm_gate_partials_f32", rms_norm_gate_partials_f32_len, rms_norm_gate_partials_f32_data, "main", 6, sizeof(vk_op_rms_norm_gate_push_constants), {1, 1, 1}, {0, 1}, 1, true);
++    }
++
+     if (sizeof(vk_op_rms_norm_mul_rope_push_constants) <= device->properties.limits.maxPushConstantsSize) {
+         for (uint32_t i = 0; i < 3; ++i) {
+             const uint32_t block_size = 128u << i;
+@@ -11965,6 +11983,9 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const
+         }
+         return nullptr;
+     case GGML_OP_RMS_NORM:
++        // the gate fusion never comes through here: it dispatches its own pipeline (see
++        // ggml_vk_rms_norm), because the paths below have no binding for the gate view.
++        GGML_ASSERT(ctx->fused_rms_norm_mode != RMS_NORM_GATE);
+         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+             if (ctx->do_add_rms_partials) {
+                 if (ctx->fused_rms_norm_mode == RMS_NORM_MUL) {
+@@ -13742,6 +13763,19 @@ static bool ggml_vk_x5_rms_scale_enabled(const ggml_backend_vk_context * ctx) {
+     return !disabled && !ctx->device->disable_graph_optimize && ctx->device->pipeline_rms_norm_scale_f32[0] != nullptr;
+ }
+ 
++// E3 (task 29), same shape of switch for the whole gate chain of a gated delta net:
++// GGML_VK_DISABLE_X5_RMS_GATE leaves the four dispatches of v0.12. It is a separate switch from E1's
++// GGML_VK_DISABLE_X5_GATE_FUSE on purpose: E3 replaces E1 on that chain (the norm, its weight, the
++// sigmoid and the gate multiply in one pass), so the two have to be measurable one without the other.
++// Both need the same thing from ggml_vk_graph_optimize() - the SIGMOID of the gate left where the model
++// put it, see x5_gate_protected - so that pass asks for either switch, and with this one off the node
++// order is exactly the one task 28 shipped.
++static bool ggml_vk_x5_rms_gate_enabled(const ggml_backend_vk_context * ctx) {
++    static const bool disabled = getenv("GGML_VK_DISABLE_X5_RMS_GATE") != nullptr;
++
++    return !disabled && !ctx->device->disable_graph_optimize && ctx->device->pipeline_rms_norm_gate_f32[0] != nullptr;
++}
++
+ // the chain of x5-conv-chain.h plus what a dispatch needs on top of the shape. Every index the shader
+ // uses is an f32 element count from the start of a tensor's buffer, so every tensor has to be f32 with
+ // a plain element stride and no misaligned start, no operand may sit partially inside a destination,
+@@ -14335,6 +14369,48 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
+         return;
+     }
+ 
++    if (ctx->fused_rms_norm_mode == RMS_NORM_GATE) {
++        // E3 (task 29): norm, weight multiply, sigmoid of the gate view and the multiply of the two in
++        // one pass. It does not go through ggml_vk_op_f32 - that path binds four buffers and the gate
++        // needs a fifth (see ggml_vk_can_fuse_rms_norm_gate for what was checked).
++        GGML_ASSERT(ctx->num_additional_fused_ops == 3);
++        GGML_ASSERT(!ctx->do_add_rms_partials);  // single row norms are refused by the guard above
++
++        ggml_tensor * mulw  = cgraph->nodes[node_idx + 1];
++        ggml_tensor * gate  = cgraph->nodes[node_idx + 3];
++        const ggml_tensor * z       = cgraph->nodes[node_idx + 2]->src[0];
++        const ggml_tensor * weight  = (mulw->src[0] == rms) ? mulw->src[1] : mulw->src[0];
++        const uint32_t      z_esize = ggml_type_size(z->type);
++
++        vk_op_rms_norm_gate_push_constants pc;
++        pc.bin = ggml_vk_rms_norm_push_constants(src0, weight, gate, op_params[0], 0);
++        init_pushconst_tensor_offsets(ctx, pc.bin, src0, weight, nullptr, nullptr, gate);
++        pc.gate_nb1    = (uint32_t)(z->nb[1] / z_esize);
++        pc.gate_nb2    = (uint32_t)(z->nb[2] / z_esize);
++        pc.gate_offset = get_misalign_bytes(ctx, z) / z_esize;
++
++        vk_pipeline pipeline = ggml_vk_rms_norm_pipeline(ctx->device->pipeline_rms_norm_gate_f32, src0->ne[0]);
++        GGML_ASSERT(pipeline != nullptr);
++        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++            {
++                ggml_vk_tensor_subbuffer(ctx, src0, true),
++                ggml_vk_tensor_subbuffer(ctx, weight, true),
++                ggml_vk_tensor_subbuffer(ctx, gate, true),
++                // bindings 3 and 4 are the partials/residual slots of the other epilogues: unused by
++                // this one, but the descriptor set is laid out by binding index so they need a buffer.
++                ggml_vk_tensor_subbuffer(ctx, src0, true),
++                ggml_vk_tensor_subbuffer(ctx, src0, true),
++                ggml_vk_tensor_subbuffer(ctx, z, true),
++            }, pc, {
++                (uint32_t)src0->ne[1],
++                std::min((uint32_t)src0->ne[2], ctx->device->properties.limits.maxComputeWorkGroupCount[1]),
++                std::min((uint32_t)src0->ne[3], ctx->device->properties.limits.maxComputeWorkGroupCount[2]),
++            });
++        ggml_vk_rms_norm_finish(ctx, src0);
++        return;
++    }
++
+     if (ctx->fused_rms_norm_mode == RMS_NORM_MUL_ADD || ctx->fused_rms_norm_mode == RMS_NORM_MUL_ADD_MUL) {
+         ggml_tensor * mul = cgraph->nodes[node_idx + 1];
+         ggml_tensor * add = cgraph->nodes[node_idx + 2];
+@@ -18058,6 +18134,91 @@ bool ggml_vk_can_fuse_rms_norm_scale(ggml_backend_vk_context * ctx, const struct
+     return true;
+ }
+ 
++// E3 (task 29): the gate of a gated delta net in one rms_norm pass.
++//
++//     RMS_NORM(norm-N) -> MUL(x, ssm_norm weight) -> SIGMOID(z-N view) -> MUL(both)
++//
++// z is the slice of the qkvz projection the model uses as the gate (build_norm_gated in
++// src/models/qwen4exp.cpp): the same shape as the norm, one contiguous ne0*ne1 block per token, the
++// tokens a whole projection row apart - nb = (4, 512, 49152) bytes, i.e. the "nc" of the profile row
++// "SIGMOID dst(128,32,1024,1) s0(128,32,1024,1) nc", and what x5_g_is_gate_view() describes.
++//
++// What the pass saves over E1 (task 28, which fuses only the last pair) is the norm result and the
++// gate value: of the 7 tensor passes the chain does in service, 3 are left (117,4 MB -> 50,3 MB per
++// layer, byte count and profile rows in compiti/27-rapporto.md §2).
++//
++// ggml_can_fuse_subgraph_ext() checks the graph half - four consecutive nodes, each of the first three
++// used only inside them, none of them an output of the graph or missing its COMPUTE flag. The edges of
++// this pattern are not a chain (the SIGMOID reads the qkvz slice, not the MUL), so the reads are checked
++// by hand below. Then the pass itself: f32 throughout, the strides rms_norm.comp indexes the gate with,
++// and the destination layout its d_offset formula assumes.
++static bool ggml_vk_can_fuse_rms_norm_gate(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
++                                           int node_idx) {
++    if (!ggml_vk_x5_rms_gate_enabled(ctx) || node_idx + 3 >= cgraph->n_nodes) {
++        return false;
++    }
++    if (!ggml_can_fuse_subgraph(cgraph, node_idx, rms_norm_gate_pattern, { node_idx + 3 })) {
++        return false;
++    }
++
++    const ggml_tensor * rms  = cgraph->nodes[node_idx + 0];
++    const ggml_tensor * mulw = cgraph->nodes[node_idx + 1];
++    const ggml_tensor * sig  = cgraph->nodes[node_idx + 2];
++    const ggml_tensor * gate = cgraph->nodes[node_idx + 3];
++
++    // the pattern says UNARY; only the sigmoid epilogue is compiled
++    if (ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID) {
++        return false;
++    }
++    // the plain norm: its weight is the MUL of the pattern. That is exactly the case
++    // ggml_vk_can_fuse_rms_norm_scale() refuses (a norm with src[1] would drop the weight), so E3 and
++    // E4 can never want the same node.
++    if (rms->src[1] != nullptr) {
++        return false;
++    }
++    // no sample term in the gate index: rms_norm.comp walks dim 3 as samples, and the gate view has
++    // ne[3] == 1 (x5_g_is_gate_view), so the norm must not have any either
++    if (rms->ne[3] != 1) {
++        return false;
++    }
++    const ggml_tensor * x      = rms->src[0];
++    const ggml_tensor * weight = (mulw->src[0] == rms) ? mulw->src[1] : ((mulw->src[1] == rms) ? mulw->src[0] : nullptr);
++    const ggml_tensor * z      = sig->src[0];
++    if (x == nullptr || weight == nullptr || z == nullptr || sig->src[1] != nullptr) {
++        return false;
++    }
++    // the last MUL has to combine the MUL of the weight with the sigmoid of the gate
++    if (!((gate->src[0] == mulw && gate->src[1] == sig) ||
++          (gate->src[0] == sig && gate->src[1] == mulw))) {
++        return false;
++    }
++    // f32 throughout: rms_norm_gate_f32 has the epilogue, the bf16 family does not
++    if (x->type != GGML_TYPE_F32 || weight->type != GGML_TYPE_F32 || z->type != GGML_TYPE_F32 ||
++        rms->type != GGML_TYPE_F32 || mulw->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32 ||
++        gate->type != GGML_TYPE_F32) {
++        return false;
++    }
++    // one weight value per column, adjacent: the shader reads data_b[col]. A shorter weight would go
++    // through the ncols > ne10 broadcast path, which is left to the rms_norm_mul pipelines.
++    if (weight->ne[0] != rms->ne[0] || weight->ne[1] != 1 || weight->ne[2] != 1 || weight->ne[3] != 1 ||
++        !ggml_is_contiguous(weight)) {
++        return false;
++    }
++    // same rows everywhere, and the gate has to be the gate view the epilogue indexes with its strides
++    if (!ggml_are_same_shape(mulw, rms) || !ggml_are_same_shape(sig, rms) ||
++        !ggml_are_same_shape(gate, rms) || !ggml_are_same_shape(z, rms) || !x5_g_is_gate_view(z)) {
++        return false;
++    }
++    // x by row/channel/sample strides, dst with the contiguous layout formula of rms_norm.comp. Single
++    // row norms are refused because those are the ones ggml_vk_compute_forward pairs with an ADD and
++    // routes through the partials pipelines (see the assert in ggml_vk_rms_norm).
++    if (!ggml_is_contiguous_rows(x) || !ggml_is_contiguous(gate) || ggml_nrows(rms) == 1) {
++        return false;
++    }
++
++    return true;
++}
++
+ bool ggml_vk_can_fuse_snake(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+     GGML_UNUSED(ctx);
+     if (!ggml_can_fuse(cgraph, node_idx, snake_pattern)) {
+@@ -18579,6 +18740,22 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 // it - into registers here - before anything of it is written
+                 op_srcs_fused_elementwise[0] = true;
+                 op_srcs_fused_elementwise[1] = true;
++            } else if (ggml_vk_can_fuse_rms_norm_gate(ctx, cgraph, i)) {
++                // E3 (task 29): the whole gate chain of a gated delta net. It has to be tried before
++                // the {RMS_NORM, MUL} pair below, or that one takes the norm and the chain stays at
++                // three dispatches (E1's {SIGMOID, MUL} pair is later still).
++                ctx->num_additional_fused_ops = 3;
++                ctx->fused_rms_norm_mode = RMS_NORM_GATE;
++                fusion_string = "RMS_NORM_GATE";
++                // x and the weight as in RMS_NORM_MUL: one workgroup owns a whole row, reads it into
++                // registers and only then writes. The gate view may not sit under the destination: the
++                // pass reads element (row, channel, col) of it and writes a contiguous dst, so an
++                // overlap would not be the element-by-element copy the flag vouches for. The last node's
++                // srcs are the two intermediates the pass elides, which the check exempts anyway.
++                op_srcs_fused_elementwise[0] = true;
++                op_srcs_fused_elementwise[1] = true;
++                op_srcs_fused_elementwise[2] = false;
++                op_srcs_fused_elementwise[3] = false;
+             } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL })) {
+                 ctx->num_additional_fused_ops = 1;
+                 ctx->fused_rms_norm_mode = RMS_NORM_MUL;
+@@ -18920,8 +19097,12 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+     // which ggml_vk_graph_optimize() has to bring together before the fusion check can see them
+     const bool x5_rms_scale_opt = ggml_vk_x5_rms_scale_enabled(ctx);
+     // and so does the gate of a gated delta net: its SIGMOID and the MUL consuming it, which have to
+-    // stay where the model put them for ggml_vk_can_fuse_unary_mul_pair() to see them adjacent
+-    const bool x5_gate_fuse_opt = ggml_vk_x5_gate_fuse_enabled(ctx);
++    // stay where the model put them for the fusion check to see them next to each other. E1 (the pair,
++    // ggml_vk_can_fuse_unary_mul_pair) and E3 (the norm, its weight and that pair, rms_norm_gate) need
++    // the same order - without it the c27 trace measured the MUL of the gate 9 positions behind its
++    // sigmoid and the norm 2 behind that - so the rule is asked for by either switch. With both off the
++    // scan is the one of v0.12; with E3 off it is exactly what task 28 shipped.
++    const bool x5_gate_fuse_opt = ggml_vk_x5_gate_fuse_enabled(ctx) || ggml_vk_x5_rms_gate_enabled(ctx);
+ 
+     auto const &is_empty = [](const ggml_tensor * node) -> bool {
+         return node->op == GGML_OP_NONE || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_TRANSPOSE || node->op == GGML_OP_VIEW || node->op == GGML_OP_PERMUTE;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/generic_binary_head.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/generic_binary_head.glsl
+index dc657f3..b4294bb 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/generic_binary_head.glsl
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/generic_binary_head.glsl
+@@ -17,6 +17,13 @@ layout (push_constant) uniform parameter
+ #if RMS_NORM_ROPE_FUSION
+     rope_params rope;
+ #endif
++#if RMS_NORM_GATE_FUSION
++    // Gate view of RMS_NORM_GATE_FUSION (rms_norm.comp / rms_norm_partials.comp), in elements and from
++    // the start of the bound descriptor: nb1 between the rows of a token, nb2 between tokens, and the
++    // element offset of the view when the descriptor had to be aligned down. Mirrored by
++    // vk_op_rms_norm_gate_push_constants in ggml-vulkan-push-constants.h - keep the two in step.
++    uint gate_nb1; uint gate_nb2; uint gate_offset;
++#endif
+ } p;
+ 
+ #if !RMS_NORM_ROPE_FUSION
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/rms_norm.comp b/ggml/src/ggml-vulkan/vulkan-shaders/rms_norm.comp
+index 034d1bd..ae372e1 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/rms_norm.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/rms_norm.comp
+@@ -47,6 +47,18 @@ layout (binding = 6) readonly buffer R_I {uvec2 rope_data_i[];}; // indices for
+ layout (binding = 3) readonly buffer C {C_TYPE data_c[];};
+ layout (binding = 4) readonly buffer E {float data_e[];};
+ 
++#elif RMS_NORM_GATE_FUSION
++
++// The gate of a gated delta net, one pass for four nodes: the norm, its MUL by the norm weight, the
++// SIGMOID of the gate value and the MUL combining the two. The gate value is not a tensor of its own -
++// it is a slice of the rows of the qkvz projection - so data_g is that view and its strides come in
++// the push constants (p.gate_nb1/p.gate_nb2/p.gate_offset in generic_binary_head.glsl). Bindings 3 and
++// 4 belong to the other epilogues and stay unused here. See ggml_vk_can_fuse_rms_norm_gate().
++//
++// do_multiply has to be true: the weight of the norm is the MUL of the pattern, and the epilogue below
++// only exists in the two do_multiply branches (see the pipeline creation in ggml-vulkan.cpp).
++layout (binding = 5) readonly buffer G {float data_g[];};
++
+ #elif RMS_NORM_SET_ROWS_FUSION
+ 
+ layout (binding = 3) readonly buffer I {uvec2 data_i[];};
+@@ -58,6 +70,14 @@ layout (constant_id = 1) const bool do_multiply = false;
+ layout (constant_id = 2) const bool do_post_multiply = false;
+ #endif
+ 
++#if RMS_NORM_GATE_FUSION
++// op_sigmoid of unary.comp, copied character for character: the fused pass has to produce the same f32
++// value the separate SIGMOID node wrote, byte for byte.
++float x5_gate_sigmoid(float x) {
++    return 1.0f / (1.0f + exp(-x));
++}
++#endif
++
+ shared FLOAT_TYPE sumsh[BLOCK_SIZE];
+ 
+ void rms_norm(uint num_iters) {
+@@ -87,6 +107,13 @@ void rms_norm(uint num_iters) {
+             uint32_t d_offset = data_i[channel].x*p.nb21 + row*ncols + get_doffset();
+ #else
+             uint32_t d_offset = ((samp*nchannels + channel)*nrows + row)*ncols + get_doffset();
++#endif
++#if RMS_NORM_GATE_FUSION
++            // row/channel/samp index dims 1/2/3 of the gate view exactly as they index x above: the
++            // view holds one ne00*ne01 block per token, the tokens p.gate_nb2 elements apart, and
++            // p.gate_offset is where the view starts inside its buffer (descriptor aligned down).
++            // ggml_vk_can_fuse_rms_norm_gate() only accepts ne[3] == 1, so samp is always 0.
++            uint32_t g_offset = row*p.gate_nb1 + channel*p.gate_nb2 + p.gate_offset;
+ #endif
+             FLOAT_TYPE sum = FLOAT_TYPE(0.0f); // partial sum for thread in warp
+ 
+@@ -164,6 +191,12 @@ void rms_norm(uint num_iters) {
+                         if (do_post_multiply) {
+                             value *= FLOAT_TYPE(data_e[0]);
+                         }
++#endif
++#if RMS_NORM_GATE_FUSION
++                        // Two statements on purpose, like the RMS_NORM_SCALE note below: the first is the
++                        // value the rms_norm_mul node stored, the second is what the gate MUL node read.
++                        // (scale*(x*w))*gate and (scale*x)*(w*gate) are not the same float.
++                        value = value * x5_gate_sigmoid(FLOAT_TYPE(data_g[g_offset + col]));
+ #endif
+                         data_d[d_offset + col] = FLOAT_TO_D(value);
+                     }
+@@ -178,6 +211,10 @@ void rms_norm(uint num_iters) {
+                         if (do_post_multiply) {
+                             value *= FLOAT_TYPE(data_e[0]);
+                         }
++#endif
++#if RMS_NORM_GATE_FUSION
++                        // two statements, see the note in the branch above
++                        value = value * x5_gate_sigmoid(FLOAT_TYPE(data_g[g_offset + col]));
+ #endif
+                         data_d[d_offset + col] = FLOAT_TO_D(value);
+                     }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/rms_norm_partials.comp b/ggml/src/ggml-vulkan/vulkan-shaders/rms_norm_partials.comp
+index 721bfd3..f1ca5a2 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/rms_norm_partials.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/rms_norm_partials.comp
+@@ -23,6 +23,19 @@ layout (binding = 4) readonly buffer C {float data_c[];};
+ layout (binding = 5) readonly buffer E {float data_e[];};
+ #endif
+ 
++#if RMS_NORM_GATE_FUSION
++// The gate view of the {RMS_NORM, MUL, SIGMOID, MUL} fusion, strides in the push constants. Binding 5
++// is the residual of the ADD epilogue above; the two are never compiled together. ggml_vk_can_fuse_rms_norm_gate()
++// refuses the shapes that would need this pass (single-row norms), so the variant exists to keep the
++// family complete.
++layout (binding = 5) readonly buffer G {float data_g[];};
++
++// op_sigmoid of unary.comp, character for character (see rms_norm.comp)
++float x5_gate_sigmoid(float x) {
++    return 1.0f / (1.0f + exp(-x));
++}
++#endif
++
+ shared FLOAT_TYPE sumsh[BLOCK_SIZE];
+ 
+ void main() {
+@@ -44,6 +57,9 @@ void main() {
+     uint32_t a_offset = samp*stride_sample + channel*stride_channel + row*stride_row + get_aoffset();
+     uint32_t b_offset = src1_idx(0, row, channel, samp) + get_boffset();
+     uint32_t d_offset = ((samp*nchannels + channel)*nrows + row)*ncols + get_doffset();
++#if RMS_NORM_GATE_FUSION
++    uint32_t g_offset = row*p.gate_nb1 + channel*p.gate_nb2 + p.gate_offset;
++#endif
+ 
+     FLOAT_TYPE sum = FLOAT_TYPE(0.0f); // partial sum for thread in warp
+ 
+@@ -78,6 +94,10 @@ void main() {
+             if (do_post_multiply) {
+                 value *= FLOAT_TYPE(data_e[0]);
+             }
++#endif
++#if RMS_NORM_GATE_FUSION
++            // two statements: the value the rms_norm_mul node stored, then the gate MUL's product
++            value = value * x5_gate_sigmoid(FLOAT_TYPE(data_g[g_offset + col]));
+ #endif
+             data_d[d_offset + col] = D_TYPE(value);
+         }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index a6ad370..7af489d 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -902,6 +902,9 @@ void process_shaders() {
+         string_to_spv("rms_norm_f32" + suffix, "rms_norm.comp", rms_dict);
+         // rms_norm with the scalar factor of a following SCALE folded in (RMS_NORM_SCALE fusion)
+         string_to_spv("rms_norm_scale_f32" + suffix, "rms_norm.comp", merge_maps(rms_dict, {{"RMS_NORM_SCALE_FUSION", "1"}}));
++        // rms_norm with the whole gate of a gated delta net folded in - weight multiply, sigmoid of the
++        // strided z view and the multiply of the two (RMS_NORM_GATE fusion)
++        string_to_spv("rms_norm_gate_f32" + suffix, "rms_norm.comp", merge_maps(rms_dict, {{"RMS_NORM_GATE_FUSION", "1"}}));
+         string_to_spv("rms_norm_bf16" + suffix, "rms_norm.comp", rms_bf16_dict);
+         string_to_spv("rms_norm_mul_add_f32" + suffix, "rms_norm.comp", merge_maps(rms_dict, {{"RMS_NORM_ADD_FUSION", "1"}}));
+         string_to_spv("rms_norm_mul_add_bf16_f32" + suffix, "rms_norm.comp", merge_maps(rms_bf16_dict, {{"RMS_NORM_ADD_FUSION", "1"}}));
+@@ -918,6 +921,7 @@ void process_shaders() {
+     string_to_spv("rms_norm_mul_add_partials_f32", "rms_norm_partials.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"RMS_NORM_ADD_FUSION", "1"}}));
+     string_to_spv("rms_norm_partials_f32", "rms_norm_partials.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
+     string_to_spv("rms_norm_scale_partials_f32", "rms_norm_partials.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"RMS_NORM_SCALE_FUSION", "1"}}));
++    string_to_spv("rms_norm_gate_partials_f32", "rms_norm_partials.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"RMS_NORM_GATE_FUSION", "1"}}));
+     string_to_spv("rms_norm_back_f32", "rms_norm_back.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
+     string_to_spv("l2_norm_f32", "l2_norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
+ 
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index a77c5d3..35f1dad 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -4279,6 +4279,108 @@ struct test_rms_norm_scale_fusion : public test_case {
+     }
+ };
+ 
++// GGML_OP_RMS_NORM + MUL(norm weight) + SIGMOID(z view) + MUL - the gate of a gated delta net
++// (build_norm_gated in src/models/qwen4exp.cpp). The Vulkan backend runs the four nodes in one
++// rms_norm pass behind GGML_VK_DISABLE_X5_RMS_GATE, so both ways have to give the CPU numbers.
++//
++// z is not a tensor of its own: it is a slice of the rows of the qkvz projection, one ne0*ne1 block per
++// token with the tokens a whole projection row apart - nb = (4, 512, 49152) bytes for a (128,32,T,1)
++// gate, i.e. the "nc" of the profile row "SIGMOID dst(128,32,1024,1) s0(128,32,1024,1) nc". z_layout
++// "gap" spaces the rows of a token as well, so it is neither ggml_is_contiguous_1 nor the gate form
++// (nb[1] != ne[0]*nb[0], as for the beta_sigmoid sources of the same model) and has to stay unfused.
++// normw_twice lets another node read norm*weight, whose value the fused pass keeps in registers.
++// swapped puts the gate first in the final MUL.
++//
++// The output is an add whose first operand is a second sigmoid of the same z, and that is not
++// decoration: ggml puts the VIEW node of z in the graph where its walk from the output reaches it,
++// which is between the MUL of the weight and the sigmoid of the gate, while the fusion check wants the
++// four nodes consecutive. The second reader puts that VIEW node in front of the norm instead - in the
++// model the qkvz projection sits some forty nodes earlier, which is what does it there.
++struct test_rms_norm_gate_fusion : public test_case {
++    const std::array<int64_t, 4> ne;
++    const float eps;
++    const std::string z_layout;   // "gate_view", "gap"
++    const bool normw_twice;
++    const bool swapped;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "RMS_NORM_GATE_FUSION";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    std::string vars() override {
++        return VARS_TO_STR5(ne, eps, z_layout, normw_twice, swapped);
++    }
++
++    test_rms_norm_gate_fusion(std::array<int64_t, 4> ne = {128, 32, 4, 1}, float eps = 1e-6f,
++                              std::string z_layout = "gate_view", bool normw_twice = false,
++                              bool swapped = false)
++        : ne(ne), eps(eps), z_layout(std::move(z_layout)), normw_twice(normw_twice), swapped(swapped) {}
++
++    // z as the model builds it: a slice of the rows of a wider projection, one ne0*ne1 block per
++    // token, the tokens a whole projection row apart. "gap" breaks the first of those two rules.
++    ggml_tensor * gate_z(ggml_context * ctx) {
++        const int64_t es = ggml_type_size(GGML_TYPE_F32);
++        ggml_tensor * base = nullptr;
++        int64_t nb1 = 0;
++        int64_t nb2 = 0;
++        if (z_layout == "gap") {
++            base = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2 * ne[0], ne[1] * (ne[2] + 8));
++            nb1 = 2 * ne[0] * es;                 // != ne[0]*nb[0]: not the gate form
++            nb2 = 2 * ne[1] * nb1;
++        } else {
++            base = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3 * ne[0] * ne[1], ne[2]);
++            nb1 = ne[0] * es;                     // one contiguous block per token
++            nb2 = 3 * ne[0] * ne[1] * es;         // the tokens a whole projection row apart
++        }
++        ggml_set_name(base, "zbase");
++        ggml_tensor * z = ggml_view_4d(ctx, base, ne[0], ne[1], ne[2], ne[3], nb1, nb2, base->nb[3], 0);
++        ggml_set_name(z, "z");
++        return z;
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * z = gate_z(ctx);
++
++        ggml_tensor * x = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
++        ggml_set_name(x, "x");
++        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
++        ggml_set_name(w, "w");
++
++        ggml_tensor * norm = ggml_rms_norm(ctx, x, eps);
++        ggml_set_name(norm, "norm");
++        ggml_tensor * normw = ggml_mul(ctx, norm, w);
++        ggml_set_name(normw, "normw");
++
++        ggml_tensor * gate = ggml_sigmoid(ctx, z);
++        ggml_set_name(gate, "gate");
++
++        ggml_tensor * out = swapped ? ggml_mul(ctx, gate, normw) : ggml_mul(ctx, normw, gate);
++        ggml_set_name(out, "out");
++
++        ggml_tensor * probe = ggml_sigmoid(ctx, z);
++        ggml_set_name(probe, "z_probe");
++        out = ggml_add(ctx, probe, out);
++        ggml_set_name(out, "out_probe");
++
++        if (normw_twice) {
++            ggml_tensor * extra = ggml_scale(ctx, normw, 0.5f);
++            ggml_set_name(extra, "extra");
++            out = ggml_add(ctx, out, extra);
++            ggml_set_name(out, "out_twice");
++        }
++        return out;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
++            init_tensor_uniform(t, -10.f, 10.f);
++        }
++    }
++};
++
+ // GGML_OP_RMS_NORM_BACK
+ struct test_rms_norm_back : public test_case {
+     const ggml_type type;
+@@ -14613,6 +14715,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_rms_norm_scale_fusion(std::array<int64_t, 4>{ 128,  1, 1, 1 }, 1e-6f, 0.08838834764831845f, true));
+     test_cases.emplace_back(new test_rms_norm_scale_fusion(std::array<int64_t, 4>{ 128, 16, 1, 1 }, 1e-6f, 0.08838834764831845f));
+ 
++    // The gated delta net gate of qwen4exp (build_norm_gated): the norm of the projection output, its
++    // weight, the sigmoid of the z slice of the qkvz rows and the multiply of the two - the chain E3
++    // runs in one rms_norm pass behind GGML_VK_DISABLE_X5_RMS_GATE. Real shape (128,32,T,1) with real
++    // z strides; the widths cover a block size, a non multiple and the T = 1 graph of the decode.
++    test_cases.emplace_back(new test_rms_norm_gate_fusion(std::array<int64_t, 4>{ 128, 32, 4, 1 }));
++    test_cases.emplace_back(new test_rms_norm_gate_fusion(std::array<int64_t, 4>{ 128, 32, 1, 1 }));
++    test_cases.emplace_back(new test_rms_norm_gate_fusion(std::array<int64_t, 4>{ 100,  3, 2, 1 }, 1e-6f, "gate_view", false, true));
++    // must not fuse: a z whose rows are spaced as well is not the gate form, and a norm result another
++    // node reads cannot be kept in registers
++    test_cases.emplace_back(new test_rms_norm_gate_fusion(std::array<int64_t, 4>{ 128, 32, 4, 1 }, 1e-6f, "gap"));
++    test_cases.emplace_back(new test_rms_norm_gate_fusion(std::array<int64_t, 4>{ 128, 32, 4, 1 }, 1e-6f, "gate_view", true));
++
+     // BF16 x with F32 weights, n > 1 because the NMSE of a single BF16 output is too noisy
+     // the widths cover every CUDA block size, with and without 4-value loads
+     for (uint32_t n : {127, 128, 512, 1024, 2048, 2816, 4096, 8192, 16385}) {
+@@ -18048,6 +18162,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     // 1024 tokens, shape and strides as the model builds them (E1, GGML_VK_DISABLE_X5_GATE_FUSE)
+     test_cases.emplace_back(new test_unary_mul(GGML_UNARY_OP_SIGMOID, GGML_TYPE_F32, { 128, 32, 1024, 1 }, true, "gate_view"));
+ 
++    // the whole gate chain of that layer - norm, weight, sigmoid, gate - in the shapes E3 folds into
++    // one rms_norm_gate pass: the width of the model and one it does not cover with a block size
++    test_cases.emplace_back(new test_rms_norm_gate_fusion(std::array<int64_t, 4>{ 128, 32, 1024, 1 }));
++    test_cases.emplace_back(new test_rms_norm_gate_fusion(std::array<int64_t, 4>{ 100, 32, 1024, 1 }));
++
+     // qwen4exp gated delta net, conv + silu with no bias: the x5_conv tile is 64 channels x 64
+     // tokens, so these cover a full tile grid, one exact tile, a rounded up token group, two
+     // sequences, and a channel count the tile does not take (the generic ssm_conv tile).
+-- 
+2.53.0
+

@@ -1,0 +1,38 @@
+# Notice
+
+## Upstream
+
+X5 Engine is a derivative work of **llama.cpp** by The ggml authors,
+distributed under the MIT license:
+<https://github.com/ggml-org/llama.cpp>
+
+This repository contains only the patch series applied on top of upstream
+commit `7de1119` (2026-12-10), not a copy of the upstream tree. Applying the
+patches produces a work covered by both copyright notices in [LICENSE](LICENSE).
+The MIT license is kept unchanged: it is the most permissive license that still
+carries the upstream attribution the MIT license requires.
+
+The patch series also adds a performance logger to the Vulkan backend
+(`GGML_VK_PERF_LOGGER`), derived from upstream code under the same license.
+
+## Model
+
+The Qwen4-35B-A3B weights (and the `IQ3_S` quantization used for the
+measurements) are **not** distributed here. They belong to their publisher and
+are governed by the model's own license. The numbers in this repository refer
+to the `Qwen4-35B-A3B GSQ-RCO IQ3_S` GGUF with its `BF16` vision projector.
+
+## Driver
+
+The measurements use a locally packaged **Mesa 26.2.4** Vulkan driver
+(`mesa-vulkan-drivers`, `libllvm22`, `libdrm*`, `libz3-4` packages from
+`resolute-updates`) installed next to the distribution driver. No Mesa binaries
+are redistributed here; `docs/build.md` explains how to download and unpack them
+from your distribution's repositories. Mesa is licensed separately (MIT for
+the Vulkan/AMD driver components, with the LLVM and libdrm components under
+their own permissive licenses).
+
+## No warranty
+
+The code was developed against one machine and one model. It is published as a
+case study; see the scope limits in the README.
