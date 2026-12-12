@@ -18,6 +18,8 @@ X5 engine v0.7      586         571           33.0     36.6   28.8
 
 A patch series (21 commits) on top of `llama.cpp` at `7de1119` (2026-12-10). It adds hand-written Vulkan compute kernels and graph fusions for the operations that dominate this model on this GPU: MoE expert tiles, hyper-connections, gated delta net, the two-pass output head, dense matmuls. Nothing outside `ggml-vulkan` changes, so the server binary keeps the standard `llama-server` OpenAI-compatible API and drops into `llama-swap` like any other build.
 
+What the model is, which kernel serves which part of it, and what was not verified: [docs/model.md](docs/model.md).
+
 It is **not** a general-purpose speedup: it is compiled and measured for `gfx1150` with `subgroup_size = 64`, 16 CUs, and Qwen4's expert/tensor shapes (`IQ3_S`, 3B active parameters). Other GPUs are untested.
 
 ## Results in detail
@@ -96,7 +98,7 @@ Details and per-version numbers: [docs/quality.md](docs/quality.md).
 
 ```
 patches/      21 commits, in order, on top of llama.cpp 7de1119
-docs/         engine, benchmarks, quality, build, history, lessons, environment
+docs/         engine, model, benchmarks, quality, build, history, lessons, environment
 tools/        guard, bench, turns, verify, compare, profile helpers
 ```
 

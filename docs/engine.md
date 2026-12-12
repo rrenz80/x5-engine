@@ -6,7 +6,7 @@
 |---|---|
 | GPU | AMD Radeon 890M (`gfx1150`), 16 CUs, subgroup size 64, KHR cooperative matrix 16×16×16 F16→F32 |
 | API | Vulkan 1.4 via RADV |
-| Model | Qwen4-35B-A3B, MoE 35B total / ~3B active, `IQ3_S`, BF16 vision projector |
+| Model | Qwen4-35B-A3B, MoE 35B total / ~3B active, `IQ3_S`, BF16 vision projector ([details](model.md)) |
 | Backend base | `llama.cpp` `7de1119` (2026-12-10), branch `x5-engine` |
 
 All changes live in `ggml/src/ggml-vulkan`: kernels in `vulkan-shaders/`, graph

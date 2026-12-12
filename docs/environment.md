@@ -42,6 +42,9 @@ engram embeddings, gated delta net and QSA attention layers, `IQ3_S` expert
 weights — a shape the upstream Vulkan backend handles correctly but not fast:
 its generic expert kernels decode 3-bit weights one block at a time.
 
+The model in detail, with the kernel-to-component map and the list of things
+that were not verified: [model.md](model.md).
+
 ## Serving integration
 
 The engine is just a `llama-server` build, so it plugs into `llama-swap` as a
