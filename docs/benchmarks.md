@@ -86,6 +86,26 @@ allocated ceiling is not the cost, the tokens in use are.
 - `-ub 2048`: no gain (708–739 vs 748–751 tok/s on 4,096 tokens). Stays 1024.
 - Context above 655,360 with MTP: does not fit; without MTP it costs 17% decode.
 
+## Another model, speed only: Gemma 4 26B-A4B
+
+The binary also serves other architectures — the X5 kernels simply do not
+engage for them. Measured 2026-12-13 against the `llama.cpp` build normally
+used for Gemma, same arguments (`-c 262144 -ub 1024`, separate MTP file,
+`--spec-draft-n-max 4 --spec-draft-p-min 0.85`), alternating runs:
+
+| test | X5 engine | upstream build | delta |
+|---|---|---|---|
+| `llama-bench` pp1024 | 673.0 tok/s | 626.1 | **+7.5%** |
+| `llama-bench` tg128 (no speculation) | 18.01 | 18.21 | −1.1% |
+| server prefill, 10,734-token prompt | 553.4 tok/s | 509.1 | **+8.7%** |
+| server decode with MTP | 20.04 tok/s | 18.92 | **+5.9%** |
+| draft acceptance | 68.0% | 70.0% | — |
+
+Only the generic parts apply (the dense `x5_mm` tile covers `Q6_K`, the 72-byte
+shared-memory stride, the private Mesa): the Q6_K expert matmuls, the two-pass
+head and the router changes are gated to Qwen4. **Quality on Gemma was not
+validated** — this is a speed comparison, not an endorsement.
+
 ## How to reproduce
 
 `tools/turns.py` runs `llama-bench` with alternating on/off turns and prints

@@ -105,7 +105,8 @@ page as a model specification:
   head layout, vocabulary size;
 - exact meaning and placement of *engram embeddings* beyond the name;
 - whether the kernels help other quantizations of this model (only `IQ3_S`
-  measured) or other models (none tested);
+  measured) or other models: a **speed-only** test on Gemma 4 26B-A4B is
+  reported in [benchmarks.md](benchmarks.md), with no quality validation;
 - vision quality through the engine: the projector is loaded and image inputs
   are accepted, but the server smoke test skipped the image check (a missing
   Python imaging library on the test machine), so no image accuracy was
